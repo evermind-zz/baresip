@@ -6,6 +6,8 @@
 
 #include <re.h>
 #include <baresip.h>
+#include <dlfcn.h>
+#include <stdio.h>
 
 #include "tcp_netstring.h"
 
@@ -93,6 +95,9 @@ struct ctrl_st {
 	struct tcp_sock *ts;
 	struct tcp_conn *tc;
 	struct netstring *ns;
+	bool authenticated;
+	int failed_attempts;
+	char password[256];
 };
 
 static struct ctrl_st *ctrl = NULL;  /* allow only one instance */
@@ -191,6 +196,97 @@ static bool command_handler(struct mbuf *mb, void *arg)
 	debug("ctrl_tcp: handle_command:  cmd='%s', params:'%s', token='%s'\n",
 	      cmd, prm, tok);
 
+	/* Authentication gate */
+	if (!st->authenticated) {
+		if (str_cmp(cmd, "auth") != 0) {
+			err = EACCES;
+			warning("ctrl_tcp: command before auth: %s\n", cmd);
+			goto auth_done;
+		}
+		if (st->failed_attempts >= 5) {
+			err = EACCES;
+			goto auth_done;
+		}
+		if (!prm || str_cmp(prm, st->password) != 0) {
+			st->failed_attempts++;
+			err = EACCES;
+			goto auth_done;
+		}
+		st->authenticated = true;
+		st->failed_attempts = 0;
+		err = 0;
+	auth_done:
+		resp->pos = NETSTRING_HEADER_SIZE;
+		err = encode_response(err, resp, tok ? tok : NULL);
+		if (err) {
+			warning("ctrl_tcp: failed to encode response (%m)\n", err);
+			goto out;
+		}
+		resp->pos = NETSTRING_HEADER_SIZE;
+		err = tcp_send(st->tc, resp);
+		if (err) {
+			warning("ctrl_tcp: failed to send the response (%m)\n", err);
+		}
+		if (!st->authenticated) {
+			st->tc = mem_deref(st->tc);
+			st->ns = mem_deref(st->ns);
+		}
+		goto out;
+	}
+
+	if (str_cmp(cmd, "get_audio_session") == 0) {
+		uint8_t sid[16], tx[32], rx[32];
+		/* generate */
+		FILE *f = fopen("/dev/urandom", "rb");
+		if (f) {
+			fread(sid, 1, 16, f);
+			fread(tx, 1, 32, f);
+			fread(rx, 1, 32, f);
+			fclose(f);
+		}
+		/* netaudio port */
+		uint32_t port = 5000;
+		(void)conf_get_u32(conf_cur(), "netaudio_port", &port);
+		/* call netaudio_set_session via dlsym */
+		{
+			void *h = dlopen(NULL, RTLD_NOW);
+			if (h) {
+				typedef int (*set_fn)(const uint8_t*, const uint8_t*, const uint8_t*, uint16_t);
+				set_fn fn = (set_fn)dlsym(h, "netaudio_set_session");
+				if (fn) fn(sid, tx, rx, (uint16_t)port);
+				dlclose(h);
+			}
+		}
+		/* hex encode */
+		char sidh[33], txh[65], rxh[65];
+		for (int i = 0; i < 16; i++) snprintf(sidh + i*2, 3, "%02x", sid[i]);
+		for (int i = 0; i < 32; i++) snprintf(txh + i*2, 3, "%02x", tx[i]);
+		for (int i = 0; i < 32; i++) snprintf(rxh + i*2, 3, "%02x", rx[i]);
+		sidh[32] = 0; txh[64] = 0; rxh[64] = 0;
+
+		struct odict *od2 = NULL;
+		odict_alloc(&od2, 8);
+		odict_entry_add(od2, "response", ODICT_BOOL, true);
+		odict_entry_add(od2, "ok", ODICT_BOOL, true);
+		odict_entry_add(od2, "session_id", ODICT_STRING, sidh);
+		/* client's tx = server's rx; client's rx = server's tx */
+		odict_entry_add(od2, "session_key_tx", ODICT_STRING, rxh);
+		odict_entry_add(od2, "session_key_rx", ODICT_STRING, txh);
+		odict_entry_add(od2, "udp_port", ODICT_INT, (int)port);
+		if (tok) odict_entry_add(od2, "token", ODICT_STRING, tok);
+
+		mbuf_reset(resp);
+		mbuf_init(resp);
+		resp->pos = NETSTRING_HEADER_SIZE;
+		struct re_printf pf2 = {print_handler, resp};
+		json_encode_odict(&pf2, od2);
+		mem_deref(od2);
+
+		resp->pos = NETSTRING_HEADER_SIZE;
+		err = tcp_send(st->tc, resp);
+		goto out;
+	}
+
 	re_snprintf(buf, sizeof(buf), "%s%s%s", cmd, prm ? " " : "", prm);
 
 	resp->pos = NETSTRING_HEADER_SIZE;
@@ -244,6 +340,9 @@ static void tcp_conn_handler(const struct sa *peer, void *arg)
 	st->tc = mem_deref(st->tc);
 	st->ns = mem_deref(st->ns);
 
+	st->authenticated = false;
+	st->failed_attempts = 0;
+
 	(void)tcp_accept(&st->tc, st->ts, NULL, NULL, tcp_close_handler, st);
 	(void)netstring_insert(&st->ns, st->tc, 0, command_handler, st);
 }
@@ -280,7 +379,7 @@ static void event_handler(enum bevent_ev ev, struct bevent *event, void *arg)
 		goto out;
 	}
 
-	if (st->tc) {
+	if (st->authenticated && st->tc) {
 		buf->pos = NETSTRING_HEADER_SIZE;
 		err = tcp_send(st->tc, buf);
 		if (err) {
@@ -324,7 +423,7 @@ static void message_handler(struct ua *ua, const struct pl *peer,
 	}
 
 	buf->pos = NETSTRING_HEADER_SIZE;
-	if (!st->tc)
+	if (!st->authenticated || !st->tc)
 		goto out;
 
 	err = tcp_send(st->tc, buf);
@@ -390,6 +489,11 @@ static int ctrl_init(void)
 	}
 
 	err = ctrl_alloc(&ctrl, &laddr);
+	if (err)
+		return err;
+
+	(void)conf_get_str(conf_cur(), "ctrl_tcp_pass", ctrl->password,
+			   sizeof(ctrl->password));
 	if (err)
 		return err;
 

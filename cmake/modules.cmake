@@ -48,6 +48,7 @@ set(MODULES
   mqtt
   mwi
   natpmp
+  netaudio
   netroam
   opensles
   opus
