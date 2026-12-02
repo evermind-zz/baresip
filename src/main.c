@@ -33,7 +33,7 @@ static void signal_handler(int sig)
 
 	info("terminated by signal %d\n", sig);
 
-	ua_stop_all(false);
+	ua_stop_all(true);
 }
 
 
