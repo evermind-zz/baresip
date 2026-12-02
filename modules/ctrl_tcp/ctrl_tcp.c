@@ -95,6 +95,7 @@ struct ctrl_st {
 	struct tcp_sock *ts;
 	struct tcp_conn *tc;
 	struct netstring *ns;
+	struct tmr close_tmr;   /* deferred teardown (see conn_teardown) */
 	bool authenticated;
 	int failed_attempts;
 	char password[256];
@@ -169,6 +170,40 @@ static int encode_response(int cmd_error, struct mbuf *resp, const char *token)
 }
 
 
+/*
+ * Tear down the current connection safely.
+ *
+ * This MUST NEVER be called from within a recv/send helper callback
+ * (i.e. from command_handler), because the netstring object is executing
+ * on the stack at that point; freeing it there is a use-after-free that
+ * corrupts the TCP read loop.  Call it from the main loop (e.g. a timer)
+ * or from the accept callback instead.
+ *
+ * We clear st->tc/st->ns before dropping the references so that any
+ * re-entrant tcp_close_handler sees NULL and does not double-deref.
+ */
+static void conn_teardown(struct ctrl_st *st)
+{
+	struct netstring *ns = st->ns;
+	struct tcp_conn *tc = st->tc;
+
+	st->ns = NULL;
+	st->tc = NULL;
+	st->authenticated = false;
+
+	mem_deref(ns);
+	mem_deref(tc);
+}
+
+
+static void deferred_close_handler(void *arg)
+{
+	struct ctrl_st *st = arg;
+
+	conn_teardown(st);
+}
+
+
 static bool command_handler(struct mbuf *mb, void *arg)
 {
 	struct ctrl_st *st = arg;
@@ -228,8 +263,16 @@ static bool command_handler(struct mbuf *mb, void *arg)
 			warning("ctrl_tcp: failed to send the response (%m)\n", err);
 		}
 		if (!st->authenticated) {
-			st->tc = mem_deref(st->tc);
-			st->ns = mem_deref(st->ns);
+			/*
+			 * Auth failed.  Do NOT free st->tc/st->ns here:
+			 * we are running inside the netstring recv
+			 * callback, and destroying those objects inline
+			 * is a use-after-free that segfaults the TCP
+			 * read loop.  Defer the teardown to the main
+			 * loop via a short timer.
+			 */
+			tmr_start(&st->close_tmr, 1,
+				  deferred_close_handler, st);
 		}
 		goto out;
 	}
@@ -247,14 +290,23 @@ static bool command_handler(struct mbuf *mb, void *arg)
 		/* netaudio port */
 		uint32_t port = 5000;
 		(void)conf_get_u32(conf_cur(), "netaudio_port", &port);
-		/* call netaudio_set_session via dlsym */
+		/* call netaudio_set_session via dlsym on the module itself */
 		{
-			void *h = dlopen(NULL, RTLD_NOW);
+			/* Get module path from config */
+			char mod_path[256] = "";
+			struct pl pl_path = PL_INIT;
+			if (conf_get(conf_cur(), "module_path", &pl_path) == 0) {
+				re_snprintf(mod_path, sizeof(mod_path), "%r/netaudio.so", &pl_path);
+			} else {
+				re_snprintf(mod_path, sizeof(mod_path), "netaudio.so");
+			}
+			void *h = dlopen(mod_path, RTLD_NOW | RTLD_GLOBAL);
+			if (!h) h = dlopen("netaudio.so", RTLD_NOW | RTLD_GLOBAL);
 			if (h) {
 				typedef int (*set_fn)(const uint8_t*, const uint8_t*, const uint8_t*, uint16_t);
 				set_fn fn = (set_fn)dlsym(h, "netaudio_set_session");
 				if (fn) fn(sid, tx, rx, (uint16_t)port);
-				dlclose(h);
+				/* don't dlclose - keep handle open */
 			}
 		}
 		/* hex encode */
@@ -281,6 +333,70 @@ static bool command_handler(struct mbuf *mb, void *arg)
 		struct re_printf pf2 = {print_handler, resp};
 		json_encode_odict(&pf2, od2);
 		mem_deref(od2);
+
+		resp->pos = NETSTRING_HEADER_SIZE;
+		info("ctrl_tcp: sending get_audio_session response");
+		err = tcp_send(st->tc, resp);
+		goto out;
+	}
+
+	/*
+	 * Report the current call state so that a freshly (re)connected
+	 * control client can resynchronise its UI (e.g. restore the Hangup
+	 * button when a call is already in progress).
+	 */
+	if (str_cmp(cmd, "get_call_state") == 0) {
+		const struct call *active = NULL;
+		struct le *ule;
+
+		for (ule = list_head(uag_list()); ule && !active; ule = ule->next) {
+			const struct ua *ua = ule->data;
+			struct le *cle;
+			for (cle = list_head(ua_calls(ua)); cle; cle = cle->next) {
+				const struct call *call = cle->data;
+				switch (call_state(call)) {
+				case CALL_STATE_IDLE:
+				case CALL_STATE_TERMINATED:
+				case CALL_STATE_UNKNOWN:
+					continue;
+				default:
+					active = call;
+					break;
+				}
+				if (active)
+					break;
+			}
+		}
+
+		struct odict *od3 = NULL;
+		odict_alloc(&od3, 8);
+		odict_entry_add(od3, "response", ODICT_BOOL, true);
+		odict_entry_add(od3, "ok", ODICT_BOOL, true);
+		odict_entry_add(od3, "has_call", ODICT_BOOL, active != NULL);
+		if (active) {
+			const char *stn = call_statename(active);
+			const char *peer = call_peeruri(active);
+			const char *cid = call_id(active);
+			odict_entry_add(od3, "call_state", ODICT_STRING,
+					stn ? stn : "UNKNOWN");
+			odict_entry_add(od3, "call_incoming", ODICT_BOOL,
+					call_state(active) == CALL_STATE_INCOMING);
+			odict_entry_add(od3, "on_hold", ODICT_BOOL,
+					call_is_onhold(active));
+			if (peer)
+				odict_entry_add(od3, "peeruri", ODICT_STRING, peer);
+			if (cid)
+				odict_entry_add(od3, "call_id", ODICT_STRING, cid);
+		}
+		if (tok)
+			odict_entry_add(od3, "token", ODICT_STRING, tok);
+
+		mbuf_reset(resp);
+		mbuf_init(resp);
+		resp->pos = NETSTRING_HEADER_SIZE;
+		struct re_printf pf3 = {print_handler, resp};
+		json_encode_odict(&pf3, od3);
+		mem_deref(od3);
 
 		resp->pos = NETSTRING_HEADER_SIZE;
 		err = tcp_send(st->tc, resp);
@@ -326,7 +442,7 @@ static void tcp_close_handler(int err, void *arg)
 
 	(void)err;
 
-	st->tc = mem_deref(st->tc);
+	conn_teardown(st);
 }
 
 
@@ -336,11 +452,12 @@ static void tcp_conn_handler(const struct sa *peer, void *arg)
 
 	(void)peer;
 
-	/* only one connection allowed */
-	st->tc = mem_deref(st->tc);
-	st->ns = mem_deref(st->ns);
+	/* Cancel any pending deferred close from a previous connection */
+	tmr_cancel(&st->close_tmr);
 
-	st->authenticated = false;
+	/* only one connection allowed */
+	conn_teardown(st);
+
 	st->failed_attempts = 0;
 
 	(void)tcp_accept(&st->tc, st->ts, NULL, NULL, tcp_close_handler, st);
@@ -442,6 +559,7 @@ static void ctrl_destructor(void *arg)
 {
 	struct ctrl_st *st = arg;
 
+	tmr_cancel(&st->close_tmr);
 	mem_deref(st->tc);
 	mem_deref(st->ts);
 	mem_deref(st->ns);
@@ -459,6 +577,8 @@ static int ctrl_alloc(struct ctrl_st **stp, const struct sa *laddr)
 	st = mem_zalloc(sizeof(*st), ctrl_destructor);
 	if (!st)
 		return ENOMEM;
+
+	tmr_init(&st->close_tmr);
 
 	err = tcp_listen(&st->ts, laddr, tcp_conn_handler, st);
 	if (err) {
