@@ -2,10 +2,12 @@
  * @file netaudio.c  Authenticated UDP audio transport for baresip
  */
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
@@ -68,6 +70,29 @@ static int16_t alaw_to_pcm(unsigned char a) {
 }
 
 /* ---- session ---- */
+static int netaudio_ensure_socket(void) {
+    if (g_session.sock >= 0) return 0;
+    g_session.sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (g_session.sock < 0) return -1;
+    int reuse = 1;
+    setsockopt(g_session.sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 50000; /* 50ms timeout so src_thread exits promptly on stop/Ctrl-C */
+    setsockopt(g_session.sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in la;
+    memset(&la, 0, sizeof(la));
+    la.sin_family = AF_INET;
+    la.sin_port = htons(g_session.port ? g_session.port : NETAUDIO_DEFAULT_PORT);
+    la.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(g_session.sock, (struct sockaddr *)&la, sizeof(la)) < 0) {
+        close(g_session.sock);
+        g_session.sock = -1;
+        return -1;
+    }
+    return 0;
+}
+
 int netaudio_session_generate(void) {
     if (sodium_init() < 0) return -1;
     randombytes_buf(g_session.session_id, 16);
@@ -76,21 +101,7 @@ int netaudio_session_generate(void) {
     g_session.has_session = true;
     g_session.peer_set = false;
     g_session.tx_seq = 0;
-    if (g_session.sock <= 0) {
-        g_session.sock = socket(AF_INET, SOCK_DGRAM, 0);
-        if (g_session.sock < 0) return -1;
-        struct sockaddr_in la;
-        memset(&la, 0, sizeof(la));
-        la.sin_family = AF_INET;
-        la.sin_port = htons(g_session.port ? g_session.port : NETAUDIO_DEFAULT_PORT);
-        la.sin_addr.s_addr = htonl(INADDR_ANY);
-        if (bind(g_session.sock, (struct sockaddr *)&la, sizeof(la)) < 0) {
-            close(g_session.sock);
-            g_session.sock = -1;
-            return -1;
-        }
-    }
-    return 0;
+    return netaudio_ensure_socket();
 }
 
 int netaudio_set_session(const uint8_t *session_id, const uint8_t *tx_key,
@@ -100,19 +111,10 @@ int netaudio_set_session(const uint8_t *session_id, const uint8_t *tx_key,
     memcpy(g_session.tx_key, tx_key, 32);
     memcpy(g_session.rx_key, rx_key, 32);
     g_session.has_session = true;
+    g_session.peer_set = false;
+    g_session.tx_seq = 0;
     if (port) g_session.port = port;
-    if (g_session.sock < 0) {
-        g_session.sock = socket(AF_INET, SOCK_DGRAM, 0);
-        if (g_session.sock >= 0) {
-            struct sockaddr_in la;
-            memset(&la, 0, sizeof(la));
-            la.sin_family = AF_INET;
-            la.sin_port = htons(g_session.port ? g_session.port : NETAUDIO_DEFAULT_PORT);
-            la.sin_addr.s_addr = htonl(INADDR_ANY);
-            bind(g_session.sock, (struct sockaddr *)&la, sizeof(la));
-        }
-    }
-    return 0;
+    return netaudio_ensure_socket();
 }
 
 int netaudio_session_get(uint8_t *session_id, uint8_t *tx_key, uint8_t *rx_key) {
@@ -189,6 +191,8 @@ static int src_thread(void *arg) {
             memcpy(&g_session.peer, &from, sizeof(from));
             g_session.peer_set = true;
         }
+        static unsigned rxcount = 0;
+        if (++rxcount % 50 == 0) fprintf(stderr, "netaudio: rx %u packets\\n", rxcount);
         /* decode PCMA -> PCM */
         int16_t *samp = st->sampv;
         for (int i = 0; i < num_frames && i < NETAUDIO_PAYLOAD; i++) {
@@ -291,6 +295,8 @@ static int play_thread(void *arg) {
         size_t total = off + (size_t)ctlen;
         sendto(g_session.sock, pkt, total, 0,
                (struct sockaddr *)&g_session.peer, sizeof(g_session.peer));
+        static unsigned txcount = 0;
+        if (++txcount % 50 == 0) fprintf(stderr, "netaudio: tx %u packets\\n", txcount);
         /* pace ~20ms */
         usleep(20000);
     }
