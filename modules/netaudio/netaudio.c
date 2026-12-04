@@ -36,37 +36,49 @@ static struct {
 static struct ausrc *ausrc;
 static struct auplay *auplay;
 
-/* ---- PCMA helpers (G.711 A-law) ---- */
-static unsigned char pcm_to_alaw(int16_t sample) {
-    int s = sample >> 3;
-    int sign = (s >= 0) ? 0x80 : 0x00;
-    if (s < 0) s = -s;
-    if (s > 0xFFF) s = 0xFFF;
-    /* segment */
-    int seg = 0;
-    int mask = 0x1F;
+/* ---- PCMA helpers (G.711 A-law, standard Sun/ITU-T conversion) ---- */
+static int alaw_seg(int val)
+{
+    static const int seg_end[8] = {
+        0x1F, 0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF
+    };
     for (int i = 0; i < 8; i++) {
-        if (s <= mask) { seg = i; break; }
-        mask = (mask << 1) | 1;
-        if (i == 7) seg = 7;
+        if (val <= seg_end[i]) return i;
     }
-    int mantissa;
-    if (seg == 0) mantissa = (s >> 1) & 0x0F; /* approx */
-    else mantissa = (s >> (seg + 3)) & 0x0F;
-    int compressed = (seg << 4) | mantissa;
-    unsigned char mask_xor = (sign == 0x80) ? 0xD5 : 0x55;
-    return (unsigned char)(compressed ^ mask_xor);
+    return 8;
+}
+
+static unsigned char pcm_to_alaw(int16_t sample) {
+    int pcm = sample >> 3;
+    unsigned char mask;
+    int seg, aval;
+
+    if (pcm >= 0) {
+        mask = 0xD5;
+    } else {
+        mask = 0x55;
+        pcm = -pcm - 1;
+    }
+    seg = alaw_seg(pcm);
+    if (seg >= 8) return (unsigned char)(0x7F ^ mask);
+    aval = seg << 4;
+    if (seg < 2) aval |= (pcm >> 1) & 0x0F;
+    else         aval |= (pcm >> seg) & 0x0F;
+    return (unsigned char)(aval ^ mask);
 }
 
 static int16_t alaw_to_pcm(unsigned char a) {
-    a ^= 0x55;
-    int t = a & 0x0F;
-    int seg = (a & 0x70) >> 4;
-    int val;
-    if (seg > 0) val = (t + 0x10) << (seg + 3);
-    else val = (t << 4) + 8;
-    if (a & 0x80) return (int16_t)val;
-    return (int16_t)(-val);
+    unsigned char av = a ^ 0x55;
+    int t = (av & 0x0F) << 4;
+    int seg = (av & 0x70) >> 4;
+
+    if (seg == 0) {
+        t += 8;
+    } else {
+        t += 0x108;
+        t <<= (seg - 1);
+    }
+    return (int16_t)((av & 0x80) ? t : -t);
 }
 
 /* ---- session ---- */
