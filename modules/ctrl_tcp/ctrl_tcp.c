@@ -412,7 +412,10 @@ static int ctrl_decrypt_frame(struct ctrl_st *st, struct mbuf *mb,
 	}
 	st->ctrl_rx_seq = seq;
 
-	mbuf_init(dec);
+	// `dec` was freshly allocated by the caller; just rewind it. Calling
+	// mbuf_init() here would overwrite the struct and leak its buffer.
+	dec->pos = 0;
+	dec->end = 0;
 	err = mbuf_write_mem(dec, pt, ptlen);
 	if (!err)
 		err = mbuf_write_u8(dec, 0);
