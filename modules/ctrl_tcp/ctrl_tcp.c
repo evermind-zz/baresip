@@ -9,6 +9,8 @@
 #include <dlfcn.h>
 #include <stdio.h>
 
+#include <crypto_frame.h>
+
 #include "tcp_netstring.h"
 
 
@@ -97,8 +99,18 @@ struct ctrl_st {
 	struct netstring *ns;
 	struct tmr close_tmr;   /* deferred teardown (see conn_teardown) */
 	bool authenticated;
+	bool aead;              /* ctrl_tcp_aead config option */
 	int failed_attempts;
 	char password[256];
+
+	/* AEAD session: keys derived from password + session_id, never on wire */
+	uint8_t session_id[CF_SESSION_ID_LEN];
+	uint8_t ctrl_tx[CF_KEY_LEN];   /* server -> client (ctrl_s2c) */
+	uint8_t ctrl_rx[CF_KEY_LEN];   /* client -> server (ctrl_c2s) */
+	uint8_t audio_tx[CF_KEY_LEN];  /* server -> client (audio_s2c) */
+	uint8_t audio_rx[CF_KEY_LEN];  /* client -> server (audio_c2s) */
+	uint64_t ctrl_rx_seq;          /* strictly increasing client seq */
+	uint64_t ctrl_tx_seq;          /* server seq counter */
 };
 
 static struct ctrl_st *ctrl = NULL;  /* allow only one instance */
@@ -111,7 +123,8 @@ static int print_handler(const char *p, size_t size, void *arg)
 }
 
 
-static int encode_response(int cmd_error, struct mbuf *resp, const char *token)
+static int encode_response(int cmd_error, struct mbuf *resp, const char *token,
+			   const char *session_id)
 {
 	struct re_printf pf = {print_handler, resp};
 	struct odict *od = NULL;
@@ -149,6 +162,9 @@ static int encode_response(int cmd_error, struct mbuf *resp, const char *token)
 
 	if (token)
 		err |= odict_entry_add(od, "token", ODICT_STRING, token);
+	if (session_id)
+		err |= odict_entry_add(od, "session_id", ODICT_STRING,
+				       session_id);
 
 	if (err)
 		goto out;
@@ -204,17 +220,171 @@ static void deferred_close_handler(void *arg)
 }
 
 
+/** Install the far-end audio keys into the netaudio module (static or dlopen). */
+static void ctrl_install_audio_session_with_keys(struct ctrl_st *st,
+						  const uint8_t sid[CF_SESSION_ID_LEN],
+						  const uint8_t tx[CF_KEY_LEN],
+						  const uint8_t rx[CF_KEY_LEN],
+						  uint16_t port)
+{
+	(void)st;
+
+#ifdef STATIC
+	extern int netaudio_set_session(const uint8_t *, const uint8_t *,
+					const uint8_t *, uint16_t);
+	(void)netaudio_set_session(sid, tx, rx, port);
+#else
+	char mod_path[256] = "";
+	struct pl pl_path = PL_INIT;
+	if (conf_get(conf_cur(), "module_path", &pl_path) == 0)
+		re_snprintf(mod_path, sizeof(mod_path), "%r/netaudio.so", &pl_path);
+	else
+		re_snprintf(mod_path, sizeof(mod_path), "netaudio.so");
+	void *h = dlopen(mod_path, RTLD_NOW | RTLD_GLOBAL);
+	if (!h)
+		h = dlopen("netaudio.so", RTLD_NOW | RTLD_GLOBAL);
+	if (h) {
+		typedef int (*set_fn)(const uint8_t *, const uint8_t *,
+				      const uint8_t *, uint16_t);
+		set_fn fn = (set_fn)dlsym(h, "netaudio_set_session");
+		if (fn)
+			fn(sid, tx, rx, port);
+		/* don't dlclose - keep handle open */
+	}
+#endif
+}
+
+static void ctrl_install_audio_session(struct ctrl_st *st)
+{
+	uint32_t port = CF_DEFAULT_PORT;
+	(void)conf_get_u32(conf_cur(), "netaudio_port", &port);
+	ctrl_install_audio_session_with_keys(st, st->session_id,
+					     st->audio_tx, st->audio_rx,
+					     (uint16_t)port);
+}
+
+/** Generate a fresh session and derive the four channel keys locally. */
+static int ctrl_new_session(struct ctrl_st *st)
+{
+	const size_t psklen = strlen(st->password);
+
+	randombytes_buf(st->session_id, CF_SESSION_ID_LEN);
+	if (cf_derive_key((const uint8_t *)st->password, psklen, st->session_id,
+			  CF_LABEL_CTRL_C2S, st->ctrl_rx) != 0 ||
+	    cf_derive_key((const uint8_t *)st->password, psklen, st->session_id,
+			  CF_LABEL_CTRL_S2C, st->ctrl_tx) != 0 ||
+	    cf_derive_key((const uint8_t *)st->password, psklen, st->session_id,
+			  CF_LABEL_AUDIO_C2S, st->audio_rx) != 0 ||
+	    cf_derive_key((const uint8_t *)st->password, psklen, st->session_id,
+			  CF_LABEL_AUDIO_S2C, st->audio_tx) != 0)
+		return -1;
+
+	st->ctrl_rx_seq = 0;
+	st->ctrl_tx_seq = 0;
+	ctrl_install_audio_session(st);
+	return 0;
+}
+
+/** Send an mbuf whose payload is JSON (or already encrypted when AEAD is on). */
+static int ctrl_send_frame(struct ctrl_st *st, struct mbuf *mb)
+{
+	const uint8_t *plain;
+	size_t plainlen, flen, outlen;
+	uint8_t *fbuf;
+	struct mbuf *out;
+	int err;
+
+	if (!st->aead || !st->authenticated)
+		return tcp_send(st->tc, mb);
+
+	plain = mbuf_buf(mb);
+	plainlen = mbuf_get_left(mb);
+	flen = plainlen + CF_HEADER_LEN + CF_TAG_LEN;
+	fbuf = mem_alloc(flen, NULL);
+	if (!fbuf)
+		return ENOMEM;
+
+	err = cf_encrypt(st->ctrl_tx, st->session_id, ++st->ctrl_tx_seq, 0,
+			 plain, plainlen, fbuf, flen, &outlen);
+	if (err)
+		goto out;
+
+	out = mbuf_alloc(NETSTRING_HEADER_SIZE + outlen);
+	if (!out) {
+		err = ENOMEM;
+		goto out;
+	}
+	out->pos = NETSTRING_HEADER_SIZE;
+	err = mbuf_write_mem(out, fbuf, outlen);
+	if (!err) {
+		out->pos = NETSTRING_HEADER_SIZE;
+		err = tcp_send(st->tc, out);
+	}
+	mem_deref(out);
+
+ out:
+	mem_deref(fbuf);
+	return err;
+}
+
+/** Decrypt a netstring payload into plain JSON (AEAD mode only). */
+static int ctrl_decrypt_frame(struct ctrl_st *st, struct mbuf *mb,
+			      struct mbuf *dec)
+{
+	const uint8_t *payload = mbuf_buf(mb);
+	size_t len = mbuf_get_left(mb);
+	uint8_t *pt = mem_alloc(len, NULL);
+	size_t ptlen = 0;
+	uint64_t seq = 0, ts = 0;
+	int err;
+
+	if (!pt)
+		return ENOMEM;
+
+	err = cf_decrypt(st->ctrl_rx, st->session_id, payload, len,
+			 &seq, &ts, pt, len, &ptlen);
+	if (err || seq <= st->ctrl_rx_seq) {
+		mem_deref(pt);
+		return EPROTO;
+	}
+	st->ctrl_rx_seq = seq;
+
+	mbuf_init(dec);
+	err = mbuf_write_mem(dec, pt, ptlen);
+	if (!err)
+		err = mbuf_write_u8(dec, 0);
+	dec->pos = 0;
+	mem_deref(pt);
+	return err;
+}
+
+
 static bool command_handler(struct mbuf *mb, void *arg)
 {
 	struct ctrl_st *st = arg;
 	struct mbuf *resp = mbuf_alloc(2048);
+	struct mbuf *dec = NULL;
 	struct re_printf pf = {print_handler, resp};
 	struct odict *od = NULL;
 	const char *cmd, *prm, *tok;
 	char buf[1024];
 	int err;
 
-	err = json_decode_odict(&od, 32, (const char*)mb->buf, mb->end, 16);
+	if (st->aead && st->authenticated) {
+		dec = mbuf_alloc(2048);
+		if (!dec) {
+			err = ENOMEM;
+			goto out;
+		}
+		err = ctrl_decrypt_frame(st, mb, dec);
+		if (err) {
+			warning("ctrl_tcp: decrypt failed (%m)\n", err);
+			goto out;
+		}
+		mb = dec;
+	}
+
+	err = json_decode_odict(&od, 32, (const char *)mb->buf, mb->end, 16);
 	if (err) {
 		warning("ctrl_tcp: failed to decode JSON (%m)\n", err);
 		goto out;
@@ -251,13 +421,30 @@ static bool command_handler(struct mbuf *mb, void *arg)
 		st->failed_attempts = 0;
 		err = 0;
 	auth_done:
-		resp->pos = NETSTRING_HEADER_SIZE;
-		err = encode_response(err, resp, tok ? tok : NULL);
+		{
+			char sid_hex[CF_SESSION_ID_LEN * 2u + 1u] = "";
+			if (!err && st->aead && st->authenticated) {
+				if (ctrl_new_session(st) != 0) {
+					err = EPROTO;
+					st->authenticated = false;
+				}
+				else {
+					for (unsigned int i = 0; i < CF_SESSION_ID_LEN; i++)
+						snprintf(sid_hex + i * 2u, 3, "%02x",
+							 st->session_id[i]);
+				}
+			}
+			resp->pos = NETSTRING_HEADER_SIZE;
+			err = encode_response(err, resp, tok ? tok : NULL,
+					      sid_hex[0] ? sid_hex : NULL);
+		}
 		if (err) {
 			warning("ctrl_tcp: failed to encode response (%m)\n", err);
 			goto out;
 		}
 		resp->pos = NETSTRING_HEADER_SIZE;
+		/* The auth response stays plaintext: the client needs the session
+		   id in it before it can derive the keys for later frames. */
 		err = tcp_send(st->tc, resp);
 		if (err) {
 			warning("ctrl_tcp: failed to send the response (%m)\n", err);
@@ -278,60 +465,48 @@ static bool command_handler(struct mbuf *mb, void *arg)
 	}
 
 	if (str_cmp(cmd, "get_audio_session") == 0) {
-		uint8_t sid[16], tx[32], rx[32];
-		/* generate */
-		FILE *f = fopen("/dev/urandom", "rb");
-		if (f) {
-			fread(sid, 1, 16, f);
-			fread(tx, 1, 32, f);
-			fread(rx, 1, 32, f);
-			fclose(f);
-		}
-		/* netaudio port */
-		uint32_t port = 5000;
+		uint32_t port = CF_DEFAULT_PORT;
+		uint8_t sid[CF_SESSION_ID_LEN];
+		char sidh[CF_SESSION_ID_LEN * 2u + 1u] = "";
+		char txh[CF_KEY_LEN * 2u + 1u] = "", rxh[CF_KEY_LEN * 2u + 1u] = "";
+
 		(void)conf_get_u32(conf_cur(), "netaudio_port", &port);
-		/* Hand the session keys to netaudio. In a static build the module is
-		   linked into the binary, so call it directly; otherwise resolve it
-		   from the loaded module. */
-		{
-#ifdef STATIC
-			extern int netaudio_set_session(const uint8_t *, const uint8_t *,
-							const uint8_t *, uint16_t);
-			(void)netaudio_set_session(sid, tx, rx, (uint16_t)port);
-#else
-			/* Get module path from config */
-			char mod_path[256] = "";
-			struct pl pl_path = PL_INIT;
-			if (conf_get(conf_cur(), "module_path", &pl_path) == 0) {
-				re_snprintf(mod_path, sizeof(mod_path), "%r/netaudio.so", &pl_path);
-			} else {
-				re_snprintf(mod_path, sizeof(mod_path), "netaudio.so");
-			}
-			void *h = dlopen(mod_path, RTLD_NOW | RTLD_GLOBAL);
-			if (!h) h = dlopen("netaudio.so", RTLD_NOW | RTLD_GLOBAL);
-			if (h) {
-				typedef int (*set_fn)(const uint8_t*, const uint8_t*, const uint8_t*, uint16_t);
-				set_fn fn = (set_fn)dlsym(h, "netaudio_set_session");
-				if (fn) fn(sid, tx, rx, (uint16_t)port);
-				/* don't dlclose - keep handle open */
-			}
-#endif
+
+		if (st->aead) {
+			/* Keys were derived at auth time; never put them on the wire. */
+			memcpy(sid, st->session_id, CF_SESSION_ID_LEN);
 		}
-		/* hex encode */
-		char sidh[33], txh[65], rxh[65];
-		for (int i = 0; i < 16; i++) snprintf(sidh + i*2, 3, "%02x", sid[i]);
-		for (int i = 0; i < 32; i++) snprintf(txh + i*2, 3, "%02x", tx[i]);
-		for (int i = 0; i < 32; i++) snprintf(rxh + i*2, 3, "%02x", rx[i]);
-		sidh[32] = 0; txh[64] = 0; rxh[64] = 0;
+		else {
+			/* Legacy mode: random keys, sent as hex in the clear. */
+			uint8_t tx[CF_KEY_LEN], rx[CF_KEY_LEN];
+			FILE *f = fopen("/dev/urandom", "rb");
+			if (f) {
+				fread(sid, 1, CF_SESSION_ID_LEN, f);
+				fread(tx, 1, CF_KEY_LEN, f);
+				fread(rx, 1, CF_KEY_LEN, f);
+				fclose(f);
+			}
+			ctrl_install_audio_session_with_keys(st, sid, tx, rx,
+							     (uint16_t)port);
+			for (unsigned int i = 0; i < CF_KEY_LEN; i++) {
+				snprintf(txh + i * 2u, 3, "%02x", tx[i]);
+				snprintf(rxh + i * 2u, 3, "%02x", rx[i]);
+			}
+		}
+
+		for (unsigned int i = 0; i < CF_SESSION_ID_LEN; i++)
+			snprintf(sidh + i * 2u, 3, "%02x", sid[i]);
 
 		struct odict *od2 = NULL;
 		odict_alloc(&od2, 8);
 		odict_entry_add(od2, "response", ODICT_BOOL, true);
 		odict_entry_add(od2, "ok", ODICT_BOOL, true);
 		odict_entry_add(od2, "session_id", ODICT_STRING, sidh);
-		/* client's tx = server's rx; client's rx = server's tx */
-		odict_entry_add(od2, "session_key_tx", ODICT_STRING, rxh);
-		odict_entry_add(od2, "session_key_rx", ODICT_STRING, txh);
+		if (!st->aead) {
+			/* client's tx = server's rx; client's rx = server's tx */
+			odict_entry_add(od2, "session_key_tx", ODICT_STRING, rxh);
+			odict_entry_add(od2, "session_key_rx", ODICT_STRING, txh);
+		}
 		odict_entry_add(od2, "udp_port", ODICT_INT, (int)port);
 		if (tok) odict_entry_add(od2, "token", ODICT_STRING, tok);
 
@@ -344,7 +519,7 @@ static bool command_handler(struct mbuf *mb, void *arg)
 
 		resp->pos = NETSTRING_HEADER_SIZE;
 		info("ctrl_tcp: sending get_audio_session response");
-		err = tcp_send(st->tc, resp);
+		err = ctrl_send_frame(st, resp);
 		goto out;
 	}
 
@@ -407,7 +582,7 @@ static bool command_handler(struct mbuf *mb, void *arg)
 		mem_deref(od3);
 
 		resp->pos = NETSTRING_HEADER_SIZE;
-		err = tcp_send(st->tc, resp);
+		err = ctrl_send_frame(st, resp);
 		goto out;
 	}
 
@@ -424,19 +599,20 @@ static bool command_handler(struct mbuf *mb, void *arg)
 		warning("ctrl_tcp: error processing command (%m)\n", err);
 	}
 
-	err = encode_response(err, resp, tok ? tok : NULL);
+	err = encode_response(err, resp, tok ? tok : NULL, NULL);
 	if (err) {
 		warning("ctrl_tcp: failed to encode response (%m)\n", err);
 		goto out;
 	}
 
 	resp->pos = NETSTRING_HEADER_SIZE;
-	err = tcp_send(st->tc, resp);
+	err = ctrl_send_frame(st, resp);
 	if (err) {
 		warning("ctrl_tcp: failed to send the response (%m)\n", err);
 	}
 
  out:
+	mem_deref(dec);
 	mem_deref(resp);
 	mem_deref(od);
 
@@ -506,7 +682,7 @@ static void event_handler(enum bevent_ev ev, struct bevent *event, void *arg)
 
 	if (st->authenticated && st->tc) {
 		buf->pos = NETSTRING_HEADER_SIZE;
-		err = tcp_send(st->tc, buf);
+		err = ctrl_send_frame(st, buf);
 		if (err) {
 			warning("ctrl_tcp: failed to send event (%m)\n", err);
 		}
@@ -551,7 +727,7 @@ static void message_handler(struct ua *ua, const struct pl *peer,
 	if (!st->authenticated || !st->tc)
 		goto out;
 
-	err = tcp_send(st->tc, buf);
+	err = ctrl_send_frame(st, buf);
 	if (err) {
 		warning("ctrl_tcp: failed to send the SIP message (%m)\n",
 			err);
@@ -622,6 +798,11 @@ static int ctrl_init(void)
 
 	(void)conf_get_str(conf_cur(), "ctrl_tcp_pass", ctrl->password,
 			   sizeof(ctrl->password));
+	(void)conf_get_bool(conf_cur(), "ctrl_tcp_aead", &ctrl->aead);
+	if (ctrl->aead && sodium_init() < 0) {
+		warning("ctrl_tcp: sodium_init failed, AEAD disabled\n");
+		ctrl->aead = false;
+	}
 	if (err)
 		return err;
 
