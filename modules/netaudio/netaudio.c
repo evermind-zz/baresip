@@ -14,23 +14,23 @@
 #include <re.h>
 #include <rem.h>
 #include <baresip.h>
-#include <sodium.h>
+
+#include <crypto_frame.h>
 
 #include "netaudio.h"
 
-#define NETAUDIO_DEFAULT_PORT 5000
-#define NETAUDIO_PAYLOAD 160
 
 static struct {
-    uint8_t session_id[16];
-    uint8_t tx_key[32];
-    uint8_t rx_key[32];
+    uint8_t session_id[CF_SESSION_ID_LEN];
+    uint8_t tx_key[CF_KEY_LEN];
+    uint8_t rx_key[CF_KEY_LEN];
     bool has_session;
     int sock;
     struct sockaddr_storage peer;
     bool peer_set;
     uint16_t port;
     uint64_t tx_seq;
+    struct cf_replay rx_replay;
 } g_session;
 
 static struct ausrc *ausrc;
@@ -83,7 +83,7 @@ static int netaudio_ensure_socket(void) {
     struct sockaddr_in la;
     memset(&la, 0, sizeof(la));
     la.sin_family = AF_INET;
-    la.sin_port = htons(g_session.port ? g_session.port : NETAUDIO_DEFAULT_PORT);
+    la.sin_port = htons(g_session.port ? g_session.port : CF_DEFAULT_PORT);
     la.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(g_session.sock, (struct sockaddr *)&la, sizeof(la)) < 0) {
         close(g_session.sock);
@@ -95,38 +95,40 @@ static int netaudio_ensure_socket(void) {
 
 int netaudio_session_generate(void) {
     if (sodium_init() < 0) return -1;
-    randombytes_buf(g_session.session_id, 16);
-    randombytes_buf(g_session.tx_key, 32);
-    randombytes_buf(g_session.rx_key, 32);
+    randombytes_buf(g_session.session_id, CF_SESSION_ID_LEN);
+    randombytes_buf(g_session.tx_key, CF_KEY_LEN);
+    randombytes_buf(g_session.rx_key, CF_KEY_LEN);
     g_session.has_session = true;
     g_session.peer_set = false;
     g_session.tx_seq = 0;
+    cf_replay_reset(&g_session.rx_replay);
     return netaudio_ensure_socket();
 }
 
 int netaudio_set_session(const uint8_t *session_id, const uint8_t *tx_key,
                          const uint8_t *rx_key, uint16_t port) {
     if (!session_id || !tx_key || !rx_key) return -1;
-    memcpy(g_session.session_id, session_id, 16);
-    memcpy(g_session.tx_key, tx_key, 32);
-    memcpy(g_session.rx_key, rx_key, 32);
+    memcpy(g_session.session_id, session_id, CF_SESSION_ID_LEN);
+    memcpy(g_session.tx_key, tx_key, CF_KEY_LEN);
+    memcpy(g_session.rx_key, rx_key, CF_KEY_LEN);
     g_session.has_session = true;
     g_session.peer_set = false;
     g_session.tx_seq = 0;
+    cf_replay_reset(&g_session.rx_replay);
     if (port) g_session.port = port;
     return netaudio_ensure_socket();
 }
 
 int netaudio_session_get(uint8_t *session_id, uint8_t *tx_key, uint8_t *rx_key) {
     if (!g_session.has_session) return -1;
-    if (session_id) memcpy(session_id, g_session.session_id, 16);
-    if (tx_key) memcpy(tx_key, g_session.tx_key, 32);
-    if (rx_key) memcpy(rx_key, g_session.rx_key, 32);
+    if (session_id) memcpy(session_id, g_session.session_id, CF_SESSION_ID_LEN);
+    if (tx_key) memcpy(tx_key, g_session.tx_key, CF_KEY_LEN);
+    if (rx_key) memcpy(rx_key, g_session.rx_key, CF_KEY_LEN);
     return 0;
 }
 
 uint16_t netaudio_port(void) {
-    return g_session.port ? g_session.port : NETAUDIO_DEFAULT_PORT;
+    return g_session.port ? g_session.port : CF_DEFAULT_PORT;
 }
 
 /* ---- ausrc ---- */
@@ -152,11 +154,11 @@ static void ausrc_destructor(void *arg) {
 static int src_thread(void *arg) {
     struct ausrc_st *st = arg;
     int num_frames = st->prm.srate * st->prm.ptime / 1000;
-    if (num_frames <= 0) num_frames = 160;
+    if (num_frames <= 0) num_frames = CF_AUDIO_PAYLOAD;
     st->sampc = num_frames * st->prm.ch * 2;
     st->sampv = mem_zalloc(st->sampc, NULL);
     uint64_t frames = 0;
-    unsigned char pkt[512];
+    unsigned char pkt[CF_HEADER_LEN + CF_AUDIO_PAYLOAD + CF_TAG_LEN];
     while (re_atomic_rlx(&st->run)) {
         struct sockaddr_storage from;
         socklen_t flen = sizeof(from);
@@ -166,36 +168,24 @@ static int src_thread(void *arg) {
             usleep(1000);
             continue;
         }
-        if (n < 1 + 16 + 8 + 8 + 16) continue;
-        /* parse header */
-        if (pkt[0] != 1) continue;
-        if (memcmp(pkt + 1, g_session.session_id, 16) != 0) continue;
-        uint64_t seq = 0;
-        for (int i = 0; i < 8; i++) seq = (seq << 8) | pkt[17 + i];
-        /* decrypt */
-        unsigned char nonce[12];
-        memset(nonce, 0, 12);
-        for (int i = 0; i < 8; i++) nonce[i] = (seq >> (56 - 8 * i)) & 0xFF;
-        /* AAD = header (33 bytes) */
-        size_t header_len = 1 + 16 + 8 + 8;
-        unsigned char pt[NETAUDIO_PAYLOAD];
-        unsigned long long ptlen = 0;
-        if (crypto_aead_chacha20poly1305_ietf_decrypt(pt, &ptlen, NULL,
-                pkt + header_len, n - header_len, pkt, header_len, nonce,
-                g_session.rx_key) != 0) {
+        unsigned char pt[CF_AUDIO_PAYLOAD];
+        size_t ptlen = 0;
+        uint64_t seq = 0, ts = 0;
+        if (!g_session.has_session) continue;
+        if (cf_decrypt(g_session.rx_key, g_session.session_id, pkt, (size_t)n,
+                       &seq, &ts, pt, sizeof(pt), &ptlen) != 0)
             continue;
-        }
-        if (ptlen != NETAUDIO_PAYLOAD) continue;
-        /* learn peer */
-        if (!g_session.peer_set) {
-            memcpy(&g_session.peer, &from, sizeof(from));
-            g_session.peer_set = true;
-        }
+        if (ptlen != CF_AUDIO_PAYLOAD) continue;
+        if (!cf_replay_accept(&g_session.rx_replay, seq)) continue;
+        /* Re-latch on every authenticated packet so a peer address change
+           (NAT rebinding, client restart) is picked up automatically. */
+        memcpy(&g_session.peer, &from, sizeof(from));
+        g_session.peer_set = true;
         static unsigned rxcount = 0;
         if (++rxcount % 50 == 0) fprintf(stderr, "netaudio: rx %u packets\\n", rxcount);
         /* decode PCMA -> PCM */
         int16_t *samp = st->sampv;
-        for (int i = 0; i < num_frames && i < NETAUDIO_PAYLOAD; i++) {
+        for (int i = 0; i < num_frames && (size_t)i < CF_AUDIO_PAYLOAD; i++) {
             samp[i] = alaw_to_pcm(pt[i]);
         }
         struct auframe af;
@@ -252,7 +242,7 @@ static void auplay_destructor(void *arg) {
 static int play_thread(void *arg) {
     struct auplay_st *st = arg;
     int num_frames = st->prm.srate * st->prm.ptime / 1000;
-    if (num_frames <= 0) num_frames = 160;
+    if (num_frames <= 0) num_frames = CF_AUDIO_PAYLOAD;
     st->sampc = num_frames * st->prm.ch * 2;
     st->sampv = mem_zalloc(st->sampc, NULL);
     struct auframe af;
@@ -265,34 +255,19 @@ static int play_thread(void *arg) {
             continue;
         }
         /* encode PCM -> PCMA */
-        unsigned char payload[NETAUDIO_PAYLOAD];
+        unsigned char payload[CF_AUDIO_PAYLOAD];
         int16_t *samp = st->sampv;
-        for (int i = 0; i < num_frames && i < NETAUDIO_PAYLOAD; i++) {
+        for (int i = 0; i < num_frames && (size_t)i < CF_AUDIO_PAYLOAD; i++) {
             payload[i] = pcm_to_alaw(samp[i]);
         }
-        /* encrypt */
-        unsigned char pkt[512];
-        /* header */
-        size_t off = 0;
-        pkt[off++] = 1;
-        memcpy(pkt + off, g_session.session_id, 16); off += 16;
+        /* encrypt with the shared frame layout */
+        unsigned char pkt[CF_HEADER_LEN + CF_AUDIO_PAYLOAD + CF_TAG_LEN];
+        size_t total = 0;
         uint64_t seq = ++g_session.tx_seq;
-        for (int i = 7; i >= 0; i--) { pkt[off + i] = seq & 0xFF; seq >>= 8; }
-        off += 8;
-        uint64_t ts = 0; /* could use time */
-        for (int i = 7; i >= 0; i--) { pkt[off + i] = ts & 0xFF; ts >>= 8; }
-        off += 8;
-        unsigned char nonce[12];
-        memset(nonce, 0, 12);
-        uint64_t s = g_session.tx_seq;
-        for (int i = 0; i < 8; i++) nonce[i] = (s >> (56 - 8 * i)) & 0xFF;
-        unsigned long long ctlen = 0;
-        if (crypto_aead_chacha20poly1305_ietf_encrypt(pkt + off, &ctlen,
-                payload, NETAUDIO_PAYLOAD, pkt, off, NULL, nonce,
-                g_session.tx_key) != 0) {
+        if (cf_encrypt(g_session.tx_key, g_session.session_id, seq, 0,
+                       payload, CF_AUDIO_PAYLOAD, pkt, sizeof(pkt),
+                       &total) != 0)
             continue;
-        }
-        size_t total = off + (size_t)ctlen;
         sendto(g_session.sock, pkt, total, 0,
                (struct sockaddr *)&g_session.peer, sizeof(g_session.peer));
         static unsigned txcount = 0;
@@ -328,7 +303,7 @@ static int netaudio_init(void) {
     int err;
     if (sodium_init() < 0) return -1;
     g_session.sock = -1;
-    g_session.port = NETAUDIO_DEFAULT_PORT;
+    g_session.port = CF_DEFAULT_PORT;
     uint32_t p = g_session.port;
     conf_get_u32(conf_cur(), "netaudio_port", &p);
     g_session.port = (uint16_t)p;
