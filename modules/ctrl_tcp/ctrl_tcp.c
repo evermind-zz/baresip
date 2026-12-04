@@ -290,8 +290,15 @@ static bool command_handler(struct mbuf *mb, void *arg)
 		/* netaudio port */
 		uint32_t port = 5000;
 		(void)conf_get_u32(conf_cur(), "netaudio_port", &port);
-		/* call netaudio_set_session via dlsym on the module itself */
+		/* Hand the session keys to netaudio. In a static build the module is
+		   linked into the binary, so call it directly; otherwise resolve it
+		   from the loaded module. */
 		{
+#ifdef STATIC
+			extern int netaudio_set_session(const uint8_t *, const uint8_t *,
+							const uint8_t *, uint16_t);
+			(void)netaudio_set_session(sid, tx, rx, (uint16_t)port);
+#else
 			/* Get module path from config */
 			char mod_path[256] = "";
 			struct pl pl_path = PL_INIT;
@@ -308,6 +315,7 @@ static bool command_handler(struct mbuf *mb, void *arg)
 				if (fn) fn(sid, tx, rx, (uint16_t)port);
 				/* don't dlclose - keep handle open */
 			}
+#endif
 		}
 		/* hex encode */
 		char sidh[33], txh[65], rxh[65];
