@@ -36,50 +36,7 @@ static struct {
 static struct ausrc *ausrc;
 static struct auplay *auplay;
 
-/* ---- PCMA helpers (G.711 A-law, standard Sun/ITU-T conversion) ---- */
-static int alaw_seg(int val)
-{
-    static const int seg_end[8] = {
-        0x1F, 0x3F, 0x7F, 0xFF, 0x1FF, 0x3FF, 0x7FF, 0xFFF
-    };
-    for (int i = 0; i < 8; i++) {
-        if (val <= seg_end[i]) return i;
-    }
-    return 8;
-}
-
-static unsigned char pcm_to_alaw(int16_t sample) {
-    int pcm = sample >> 3;
-    unsigned char mask;
-    int seg, aval;
-
-    if (pcm >= 0) {
-        mask = 0xD5;
-    } else {
-        mask = 0x55;
-        pcm = -pcm - 1;
-    }
-    seg = alaw_seg(pcm);
-    if (seg >= 8) return (unsigned char)(0x7F ^ mask);
-    aval = seg << 4;
-    if (seg < 2) aval |= (pcm >> 1) & 0x0F;
-    else         aval |= (pcm >> seg) & 0x0F;
-    return (unsigned char)(aval ^ mask);
-}
-
-static int16_t alaw_to_pcm(unsigned char a) {
-    unsigned char av = a ^ 0x55;
-    int t = (av & 0x0F) << 4;
-    int seg = (av & 0x70) >> 4;
-
-    if (seg == 0) {
-        t += 8;
-    } else {
-        t += 0x108;
-        t <<= (seg - 1);
-    }
-    return (int16_t)((av & 0x80) ? t : -t);
-}
+/* G.711 A-law: use Baresip/libre's implementation (same as the g711 module). */
 
 /* ---- session ---- */
 static int netaudio_ensure_socket(void) {
@@ -198,7 +155,7 @@ static int src_thread(void *arg) {
         /* decode PCMA -> PCM */
         int16_t *samp = st->sampv;
         for (int i = 0; i < num_frames && (size_t)i < CF_AUDIO_PAYLOAD; i++) {
-            samp[i] = alaw_to_pcm(pt[i]);
+            samp[i] = g711_alaw2pcm(pt[i]);
         }
         struct auframe af;
         auframe_init(&af, st->prm.fmt, st->sampv, num_frames * st->prm.ch,
@@ -270,7 +227,7 @@ static int play_thread(void *arg) {
         unsigned char payload[CF_AUDIO_PAYLOAD];
         int16_t *samp = st->sampv;
         for (int i = 0; i < num_frames && (size_t)i < CF_AUDIO_PAYLOAD; i++) {
-            payload[i] = pcm_to_alaw(samp[i]);
+            payload[i] = g711_pcm2alaw(samp[i]);
         }
         /* encrypt with the shared frame layout */
         unsigned char pkt[CF_HEADER_LEN + CF_AUDIO_PAYLOAD + CF_TAG_LEN];
