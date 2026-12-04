@@ -100,10 +100,11 @@ struct ctrl_st {
 	struct tmr close_tmr;   /* deferred teardown (see conn_teardown) */
 	bool authenticated;
 	bool aead;              /* ctrl_tcp_aead config option */
+	bool kx_ready;          /* X25519 bootstrap completed */
 	int failed_attempts;
 	char password[256];
 
-	/* AEAD session: keys derived from password + session_id, never on wire */
+	/* AEAD session: keys derived from the X25519 shared secret + session_id */
 	uint8_t session_id[CF_SESSION_ID_LEN];
 	uint8_t ctrl_tx[CF_KEY_LEN];   /* server -> client (ctrl_s2c) */
 	uint8_t ctrl_rx[CF_KEY_LEN];   /* client -> server (ctrl_c2s) */
@@ -124,7 +125,8 @@ static int print_handler(const char *p, size_t size, void *arg)
 
 
 static int encode_response(int cmd_error, struct mbuf *resp, const char *token,
-			   const char *session_id)
+			   const char *session_id, const char *kx_pub,
+			   const char *kx_tag)
 {
 	struct re_printf pf = {print_handler, resp};
 	struct odict *od = NULL;
@@ -165,6 +167,10 @@ static int encode_response(int cmd_error, struct mbuf *resp, const char *token,
 	if (session_id)
 		err |= odict_entry_add(od, "session_id", ODICT_STRING,
 				       session_id);
+	if (kx_pub)
+		err |= odict_entry_add(od, "kx_pub", ODICT_STRING, kx_pub);
+	if (kx_tag)
+		err |= odict_entry_add(od, "kx_tag", ODICT_STRING, kx_tag);
 
 	if (err)
 		goto out;
@@ -206,6 +212,9 @@ static void conn_teardown(struct ctrl_st *st)
 	st->ns = NULL;
 	st->tc = NULL;
 	st->authenticated = false;
+	st->kx_ready = false;
+	st->ctrl_rx_seq = 0;
+	st->ctrl_tx_seq = 0;
 
 	mem_deref(ns);
 	mem_deref(tc);
@@ -263,26 +272,80 @@ static void ctrl_install_audio_session(struct ctrl_st *st)
 					     (uint16_t)port);
 }
 
-/** Generate a fresh session and derive the four channel keys locally. */
-static int ctrl_new_session(struct ctrl_st *st)
+static void ctrl_hex(char *out, const uint8_t *in, size_t len)
 {
-	const size_t psklen = strlen(st->password);
+	for (size_t i = 0; i < len; i++)
+		snprintf(out + i * 2u, 3, "%02x", in[i]);
+}
 
-	randombytes_buf(st->session_id, CF_SESSION_ID_LEN);
-	if (cf_derive_key((const uint8_t *)st->password, psklen, st->session_id,
-			  CF_LABEL_CTRL_C2S, st->ctrl_rx) != 0 ||
-	    cf_derive_key((const uint8_t *)st->password, psklen, st->session_id,
-			  CF_LABEL_CTRL_S2C, st->ctrl_tx) != 0 ||
-	    cf_derive_key((const uint8_t *)st->password, psklen, st->session_id,
-			  CF_LABEL_AUDIO_C2S, st->audio_rx) != 0 ||
-	    cf_derive_key((const uint8_t *)st->password, psklen, st->session_id,
-			  CF_LABEL_AUDIO_S2C, st->audio_tx) != 0)
-		return -1;
+/**
+ * X25519 bootstrap. The request only carries the client's ephemeral public
+ * key. The reply carries the server's public key, a fresh session id and an
+ * HMAC (keyed by the password) so the client can authenticate the server
+ * before sending the password inside the encrypted channel.
+ */
+static int ctrl_kx_hello(struct ctrl_st *st, const char *prm,
+			 struct mbuf *resp, const char *tok)
+{
+	uint8_t client_pub[CF_KX_PUB_LEN];
+	uint8_t server_sk[CF_KEY_LEN], server_pk[CF_KX_PUB_LEN];
+	uint8_t shared[CF_KEY_LEN];
+	uint8_t sid[CF_SESSION_ID_LEN];
+	uint8_t auth_key[CF_KEY_LEN];
+	uint8_t tag[CF_KX_TAG_LEN];
+	char server_pub_hex[CF_KX_PUB_LEN * 2u + 1u] = "";
+	char tag_hex[CF_KX_TAG_LEN * 2u + 1u] = "";
+	char sid_hex[CF_SESSION_ID_LEN * 2u + 1u] = "";
+	size_t n = 0;
+	int err;
 
+	if (!st->aead || !prm)
+		return EACCES;
+	if (sodium_hex2bin(client_pub, sizeof(client_pub), prm, strlen(prm),
+			   NULL, &n, NULL) != 0 || n != sizeof(client_pub))
+		return EINVAL;
+
+	randombytes_buf(server_sk, sizeof(server_sk));
+	server_sk[0] &= 248;
+	server_sk[31] &= 127;
+	server_sk[31] |= 64;
+	if (crypto_scalarmult_curve25519_base(server_pk, server_sk) != 0 ||
+	    crypto_scalarmult_curve25519(shared, server_sk, client_pub) != 0)
+		return EPROTO;
+
+	randombytes_buf(sid, sizeof(sid));
+	memcpy(st->session_id, sid, sizeof(sid));
+
+	if (cf_derive_key(shared, sizeof(shared), sid, CF_LABEL_CTRL_C2S,
+			  st->ctrl_rx) != 0 ||
+	    cf_derive_key(shared, sizeof(shared), sid, CF_LABEL_CTRL_S2C,
+			  st->ctrl_tx) != 0 ||
+	    cf_derive_key(shared, sizeof(shared), sid, CF_LABEL_AUDIO_C2S,
+			  st->audio_rx) != 0 ||
+	    cf_derive_key(shared, sizeof(shared), sid, CF_LABEL_AUDIO_S2C,
+			  st->audio_tx) != 0)
+		return EPROTO;
+
+	st->kx_ready = true;
 	st->ctrl_rx_seq = 0;
 	st->ctrl_tx_seq = 0;
 	ctrl_install_audio_session(st);
-	return 0;
+
+	if (cf_derive_kx_auth_key((const uint8_t *)st->password,
+				  strlen(st->password), auth_key) != 0)
+		return EPROTO;
+	cf_kx_server_tag(auth_key, client_pub, server_pk, tag);
+
+	ctrl_hex(server_pub_hex, server_pk, sizeof(server_pk));
+	ctrl_hex(tag_hex, tag, sizeof(tag));
+	ctrl_hex(sid_hex, sid, sizeof(sid));
+
+	resp->pos = NETSTRING_HEADER_SIZE;
+	err = encode_response(0, resp, tok, sid_hex, server_pub_hex, tag_hex);
+	if (err)
+		return err;
+	resp->pos = NETSTRING_HEADER_SIZE;
+	return tcp_send(st->tc, resp);
 }
 
 /** Send an mbuf whose payload is JSON (or already encrypted when AEAD is on). */
@@ -294,7 +357,7 @@ static int ctrl_send_frame(struct ctrl_st *st, struct mbuf *mb)
 	struct mbuf *out;
 	int err;
 
-	if (!st->aead || !st->authenticated)
+	if (!st->aead || !st->kx_ready)
 		return tcp_send(st->tc, mb);
 
 	plain = mbuf_buf(mb);
@@ -370,7 +433,7 @@ static bool command_handler(struct mbuf *mb, void *arg)
 	char buf[1024];
 	int err;
 
-	if (st->aead && st->authenticated) {
+	if (st->aead && st->kx_ready) {
 		dec = mbuf_alloc(2048);
 		if (!dec) {
 			err = ENOMEM;
@@ -401,11 +464,21 @@ static bool command_handler(struct mbuf *mb, void *arg)
 	debug("ctrl_tcp: handle_command:  cmd='%s', params:'%s', token='%s'\n",
 	      cmd, prm, tok);
 
+	/* X25519 bootstrap (plaintext): must run before authentication. */
+	if (!st->authenticated && str_cmp(cmd, "kx_hello") == 0) {
+		err = ctrl_kx_hello(st, prm, resp, tok);
+		goto out;
+	}
+
 	/* Authentication gate */
 	if (!st->authenticated) {
 		if (str_cmp(cmd, "auth") != 0) {
 			err = EACCES;
 			warning("ctrl_tcp: command before auth: %s\n", cmd);
+			goto auth_done;
+		}
+		if (st->aead && !st->kx_ready) {
+			err = EACCES;
 			goto auth_done;
 		}
 		if (st->failed_attempts >= 5) {
@@ -421,31 +494,17 @@ static bool command_handler(struct mbuf *mb, void *arg)
 		st->failed_attempts = 0;
 		err = 0;
 	auth_done:
-		{
-			char sid_hex[CF_SESSION_ID_LEN * 2u + 1u] = "";
-			if (!err && st->aead && st->authenticated) {
-				if (ctrl_new_session(st) != 0) {
-					err = EPROTO;
-					st->authenticated = false;
-				}
-				else {
-					for (unsigned int i = 0; i < CF_SESSION_ID_LEN; i++)
-						snprintf(sid_hex + i * 2u, 3, "%02x",
-							 st->session_id[i]);
-				}
-			}
-			resp->pos = NETSTRING_HEADER_SIZE;
-			err = encode_response(err, resp, tok ? tok : NULL,
-					      sid_hex[0] ? sid_hex : NULL);
-		}
+		resp->pos = NETSTRING_HEADER_SIZE;
+		err = encode_response(err, resp, tok ? tok : NULL, NULL, NULL,
+				      NULL);
 		if (err) {
 			warning("ctrl_tcp: failed to encode response (%m)\n", err);
 			goto out;
 		}
 		resp->pos = NETSTRING_HEADER_SIZE;
-		/* The auth response stays plaintext: the client needs the session
-		   id in it before it can derive the keys for later frames. */
-		err = tcp_send(st->tc, resp);
+		/* Once the X25519 bootstrap is done, even the auth response is
+		   encrypted. Plaintext is only used in legacy mode. */
+		err = ctrl_send_frame(st, resp);
 		if (err) {
 			warning("ctrl_tcp: failed to send the response (%m)\n", err);
 		}
@@ -599,7 +658,7 @@ static bool command_handler(struct mbuf *mb, void *arg)
 		warning("ctrl_tcp: error processing command (%m)\n", err);
 	}
 
-	err = encode_response(err, resp, tok ? tok : NULL, NULL);
+	err = encode_response(err, resp, tok ? tok : NULL, NULL, NULL, NULL);
 	if (err) {
 		warning("ctrl_tcp: failed to encode response (%m)\n", err);
 		goto out;

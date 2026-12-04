@@ -38,6 +38,14 @@
 #define CF_LABEL_AUDIO_C2S  "audio_c2s"
 #define CF_LABEL_AUDIO_S2C  "audio_s2c"
 
+/* X25519 bootstrap: password-derived key authenticates the server's
+ * ephemeral public key. Kept in sync with baresip-dialer/src/crypto.rs. */
+#define CF_KX_SALT            "baresip-kx-salt"
+#define CF_KX_INFO            "kx_auth"
+#define CF_KX_SERVER_CONTEXT  "kx-server"
+#define CF_KX_PUB_LEN         32u
+#define CF_KX_TAG_LEN         32u
+
 static inline void cf_store64_be(uint8_t *p, uint64_t v)
 {
 	for (unsigned int i = 0; i < CF_SEQ_LEN; i++)
@@ -146,6 +154,41 @@ static inline int cf_decrypt(const uint8_t key[CF_KEY_LEN],
 		*seq_out = seq;
 	*ptlen_out = (size_t)ptlen;
 	return 0;
+}
+
+/** Derive the X25519 bootstrap authentication key from the password. */
+static inline int cf_derive_kx_auth_key(const uint8_t *pw, size_t pwlen,
+					uint8_t out[CF_KEY_LEN])
+{
+	uint8_t prk[crypto_kdf_hkdf_sha256_KEYBYTES];
+
+	if (!pw || !out)
+		return -1;
+	if (crypto_kdf_hkdf_sha256_extract(prk,
+					   (const uint8_t *)CF_KX_SALT,
+					   strlen(CF_KX_SALT), pw, pwlen) != 0)
+		return -1;
+	if (crypto_kdf_hkdf_sha256_expand(out, CF_KEY_LEN, CF_KX_INFO,
+					  strlen(CF_KX_INFO), prk) != 0)
+		return -1;
+	return 0;
+}
+
+/** HMAC proving the server knows the password (authenticates kx_pub). */
+static inline void cf_kx_server_tag(const uint8_t key[CF_KEY_LEN],
+				    const uint8_t client_pub[CF_KX_PUB_LEN],
+				    const uint8_t server_pub[CF_KX_PUB_LEN],
+				    uint8_t tag[CF_KX_TAG_LEN])
+{
+	crypto_auth_hmacsha256_state st;
+
+	crypto_auth_hmacsha256_init(&st, key, CF_KEY_LEN);
+	crypto_auth_hmacsha256_update(&st,
+		(const unsigned char *)CF_KX_SERVER_CONTEXT,
+		strlen(CF_KX_SERVER_CONTEXT));
+	crypto_auth_hmacsha256_update(&st, client_pub, CF_KX_PUB_LEN);
+	crypto_auth_hmacsha256_update(&st, server_pub, CF_KX_PUB_LEN);
+	crypto_auth_hmacsha256_final(&st, tag);
 }
 
 /** 128-packet sliding replay window (matches ReplayWindow in crypto.rs). */
