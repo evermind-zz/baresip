@@ -8,6 +8,7 @@
 #include <baresip.h>
 #include <dlfcn.h>
 #include <stdio.h>
+#include <string.h>
 
 #include <crypto_frame.h>
 
@@ -255,7 +256,11 @@ static void ctrl_install_audio_session_with_keys(struct ctrl_st *st,
 	if (h) {
 		typedef int (*set_fn)(const uint8_t *, const uint8_t *,
 				      const uint8_t *, uint16_t);
-		set_fn fn = (set_fn)dlsym(h, "netaudio_set_session");
+		set_fn fn = NULL;
+		void *sym = dlsym(h, "netaudio_set_session");
+		/* Avoid the pedantic object-to-function-pointer cast. */
+		if (sym)
+			memcpy(&fn, &sym, sizeof(fn));
 		if (fn)
 			fn(sid, tx, rx, port);
 		/* don't dlclose - keep handle open */
