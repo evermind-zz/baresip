@@ -528,11 +528,13 @@ static bool command_handler(struct mbuf *mb, void *arg)
 
 	if (str_cmp(cmd, "get_audio_session") == 0) {
 		uint32_t port = CF_DEFAULT_PORT;
+		uint32_t tcp_port = 0;
 		uint8_t sid[CF_SESSION_ID_LEN];
 		char sidh[CF_SESSION_ID_LEN * 2u + 1u] = "";
 		char txh[CF_KEY_LEN * 2u + 1u] = "", rxh[CF_KEY_LEN * 2u + 1u] = "";
 
 		(void)conf_get_u32(conf_cur(), "netaudio_port", &port);
+		(void)conf_get_u32(conf_cur(), "netaudio_tcp_port", &tcp_port);
 
 		if (st->aead) {
 			/* Keys were derived at auth time; never put them on the wire. */
@@ -570,6 +572,7 @@ static bool command_handler(struct mbuf *mb, void *arg)
 			odict_entry_add(od2, "session_key_rx", ODICT_STRING, txh);
 		}
 		odict_entry_add(od2, "udp_port", ODICT_INT, (int)port);
+		odict_entry_add(od2, "tcp_port", ODICT_INT, (int)tcp_port);
 		if (tok) odict_entry_add(od2, "token", ODICT_STRING, tok);
 
 		mbuf_reset(resp);
