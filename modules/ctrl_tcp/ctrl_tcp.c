@@ -468,8 +468,12 @@ static bool command_handler(struct mbuf *mb, void *arg)
 		goto out;
 	}
 
-	debug("ctrl_tcp: handle_command:  cmd='%s', params:'%s', token='%s'\n",
-	      cmd, prm, tok);
+	if (str_cmp(cmd, "auth") == 0)
+		debug("ctrl_tcp: handle_command:  cmd='%s', params:<redacted>,"
+		      " token='%s'\n", cmd, tok);
+	else
+		debug("ctrl_tcp: handle_command:  cmd='%s', params:'%s',"
+		      " token='%s'\n", cmd, prm, tok);
 
 	/* X25519 bootstrap (plaintext): must run before authentication. */
 	if (!st->authenticated && str_cmp(cmd, "kx_hello") == 0) {
