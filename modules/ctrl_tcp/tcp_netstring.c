@@ -114,6 +114,13 @@ static bool netstring_recv_handler(int *errp, struct mbuf *mbx, bool *estab,
 
 	netstring->mb->pos = netstring->mb->end;
 
+	if (mbuf_get_left(mbx) > NETSTRING_RECV_MAX - netstring->mb->end) {
+		DEBUG_WARNING("receive: buffer exceeds max size\n");
+		netstring->mb = mem_deref(netstring->mb);
+		*errp = EMSGSIZE;
+		return true;
+	}
+
 	err = mbuf_write_mem(netstring->mb, mbuf_buf(mbx),
 			mbuf_get_left(mbx));
 	if (err) {
@@ -136,7 +143,7 @@ static bool netstring_recv_handler(int *errp, struct mbuf *mbx, bool *estab,
 
 		err = netstring_read(
 				(char*)netstring->mb->buf + netstring->mb->pos,
-				netstring->mb->end,
+				netstring->mb->end - netstring->mb->pos,
 				(char**)&mb.buf, &len);
 		if (err) {
 

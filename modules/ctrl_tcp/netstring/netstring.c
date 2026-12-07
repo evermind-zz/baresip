@@ -73,15 +73,15 @@ int netstring_read(char *buffer, size_t buffer_length,
 		return NETSTRING_ERROR_TOO_SHORT;
 
 	/* No leading zeros allowed! */
-	if (buffer[0] == '0' && isdigit(buffer[1]))
+	if (buffer[0] == '0' && isdigit((unsigned char)buffer[1]))
 		return NETSTRING_ERROR_LEADING_ZERO;
 
 	/* The netstring must start with a number */
-	if (!isdigit(buffer[0]))
+	if (!isdigit((unsigned char)buffer[0]))
 		return NETSTRING_ERROR_NO_LENGTH;
 
 	/* Read the number of bytes */
-	for (i = 0; i < buffer_length && isdigit(buffer[i]); i++) {
+	for (i = 0; i < buffer_length && isdigit((unsigned char)buffer[i]); i++) {
 
 		/* Error if more than 9 digits */
 		if (i >= 9)

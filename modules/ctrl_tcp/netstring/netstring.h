@@ -30,4 +30,9 @@ size_t netstring_buffer_size(size_t data_length);
 
 #define NETSTRING_MAX_SIZE 999999999
 
+/* Upper bound for one reassembled inbound netstring. Control messages are
+ * JSON and stay far below this; without a cap a peer could make the server
+ * buffer up to NETSTRING_MAX_SIZE bytes. */
+#define NETSTRING_RECV_MAX (1024u * 1024u)
+
 #endif
