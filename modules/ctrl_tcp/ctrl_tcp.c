@@ -334,7 +334,6 @@ static int ctrl_kx_hello(struct ctrl_st *st, const char *prm,
 	st->kx_ready = true;
 	st->ctrl_rx_seq = 0;
 	st->ctrl_tx_seq = 0;
-	ctrl_install_audio_session(st);
 
 	if (cf_derive_kx_auth_key((const uint8_t *)st->password,
 				  strlen(st->password), auth_key) != 0)
@@ -501,6 +500,11 @@ static bool command_handler(struct mbuf *mb, void *arg)
 		st->authenticated = true;
 		st->failed_attempts = 0;
 		err = 0;
+		/* Only a client that proved knowledge of the password may
+		   receive or inject call audio. Legacy mode installs the
+		   random keys when get_audio_session is handled. */
+		if (st->aead)
+			ctrl_install_audio_session(st);
 	auth_done:
 		resp->pos = NETSTRING_HEADER_SIZE;
 		err = encode_response(err, resp, tok ? tok : NULL, NULL, NULL,
