@@ -117,6 +117,25 @@ struct ctrl_st {
 
 static struct ctrl_st *ctrl = NULL;  /* allow only one instance */
 
+/* Failed-auth throttle, shared across connections: a new TCP connection
+ * replaces the old one, so a per-connection counter alone is no limit. */
+static struct {
+	unsigned failures;
+	uint64_t block_until;   /* tmr_jiffies() based, milliseconds */
+} auth_guard;
+
+static bool password_matches(const char *given, const char *expected)
+{
+	size_t glen = given ? strlen(given) : 0;
+	size_t elen = strlen(expected);
+
+	/* The length is not secret; the comparison is constant time. */
+	if (glen != elen)
+		return false;
+	return sodium_memcmp(given, expected, elen) == 0;
+}
+
+
 static int print_handler(const char *p, size_t size, void *arg)
 {
 	struct mbuf *mb = arg;
@@ -496,13 +515,22 @@ static bool command_handler(struct mbuf *mb, void *arg)
 			err = EACCES;
 			goto auth_done;
 		}
-		if (!prm || str_cmp(prm, st->password) != 0) {
+		if (!password_matches(prm, st->password)) {
+			unsigned shift;
 			st->failed_attempts++;
+			auth_guard.failures++;
+			shift = auth_guard.failures - 1u;
+			if (shift > 4)
+				shift = 4;
+			auth_guard.block_until = tmr_jiffies() +
+				(500u << shift);  /* 0.5 s .. 8 s */
 			err = EACCES;
 			goto auth_done;
 		}
 		st->authenticated = true;
 		st->failed_attempts = 0;
+		auth_guard.failures = 0;
+		auth_guard.block_until = 0;
 		err = 0;
 		/* Only a client that proved knowledge of the password may
 		   receive or inject call audio. Legacy mode installs the
@@ -717,6 +745,16 @@ static void tcp_conn_handler(const struct sa *peer, void *arg)
 	/* Cancel any pending deferred close from a previous connection */
 	tmr_cancel(&st->close_tmr);
 
+	if (tmr_jiffies() < auth_guard.block_until) {
+		/* Too many recent failures: accept and close immediately so the
+		   peer gets a clean TCP teardown instead of a connection reset. */
+		struct tcp_conn *tc = NULL;
+		info("ctrl_tcp: rejecting connection during auth backoff\n");
+		if (tcp_accept(&tc, st->ts, NULL, NULL, NULL, NULL) == 0)
+			mem_deref(tc);
+		return;
+	}
+
 	/* only one connection allowed */
 	conn_teardown(st);
 
@@ -822,6 +860,12 @@ static void ctrl_destructor(void *arg)
 	struct ctrl_st *st = arg;
 
 	tmr_cancel(&st->close_tmr);
+	sodium_memzero(st->password, sizeof(st->password));
+	sodium_memzero(st->session_id, sizeof(st->session_id));
+	sodium_memzero(st->ctrl_tx, sizeof(st->ctrl_tx));
+	sodium_memzero(st->ctrl_rx, sizeof(st->ctrl_rx));
+	sodium_memzero(st->audio_tx, sizeof(st->audio_tx));
+	sodium_memzero(st->audio_rx, sizeof(st->audio_rx));
 	mem_deref(st->tc);
 	mem_deref(st->ts);
 	mem_deref(st->ns);
@@ -864,25 +908,37 @@ static int ctrl_alloc(struct ctrl_st **stp, const struct sa *laddr)
 static int ctrl_init(void)
 {
 	struct sa laddr;
+	char password[sizeof(ctrl->password)] = "";
+	bool aead = false;
 	int err;
 
 	if (conf_get_sa(conf_cur(), "ctrl_tcp_listen", &laddr)) {
 		sa_set_str(&laddr, "0.0.0.0", CTRL_PORT);
 	}
 
+	(void)conf_get_str(conf_cur(), "ctrl_tcp_pass", password,
+			   sizeof(password));
+	(void)conf_get_bool(conf_cur(), "ctrl_tcp_aead", &aead);
+	if (aead && password[0] == '\0') {
+		warning("ctrl_tcp: ctrl_tcp_pass is required when"
+			" ctrl_tcp_aead is enabled\n");
+		return EINVAL;
+	}
+	if (!aead && password[0] == '\0')
+		warning("ctrl_tcp: no ctrl_tcp_pass configured, empty password"
+			" is accepted\n");
+	if (aead && sodium_init() < 0) {
+		warning("ctrl_tcp: sodium_init failed, AEAD disabled\n");
+		aead = false;
+	}
+
 	err = ctrl_alloc(&ctrl, &laddr);
 	if (err)
 		return err;
 
-	(void)conf_get_str(conf_cur(), "ctrl_tcp_pass", ctrl->password,
-			   sizeof(ctrl->password));
-	(void)conf_get_bool(conf_cur(), "ctrl_tcp_aead", &ctrl->aead);
-	if (ctrl->aead && sodium_init() < 0) {
-		warning("ctrl_tcp: sodium_init failed, AEAD disabled\n");
-		ctrl->aead = false;
-	}
-	if (err)
-		return err;
+	memcpy(ctrl->password, password, sizeof(password));
+	ctrl->aead = aead;
+	sodium_memzero(password, sizeof(password));
 
 	err = bevent_register(event_handler, ctrl);
 	if (err)
