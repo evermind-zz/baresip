@@ -99,14 +99,11 @@ endif()
 
 find_package(re CONFIG REQUIRED HINTS ../re/cmake)
 
-# re's config package re-runs dependency detection in the consumer's scope.
-# It looks for re's FindMBEDTLS.cmake, which is not installed, so a consumer
-# that was built with USE_MBEDTLS=ON silently loses the mbedTLS libraries.
-# Prefer the pkg-config flags from FindRE.cmake: with PKG_CONFIG_ARGN=--static
-# they contain libre's Libs.private/Requires.private (mbedTLS, zlib).
-if(PC_LIBRE_LDFLAGS)
-  set(RE_LIBS ${PC_LIBRE_LDFLAGS})
-endif()
+# re's config package re-runs dependency detection in the consumer's scope,
+# including find_package(MBEDTLS) and a libatomic check that appends `atomic`
+# to RE_LIBS on targets without 64-bit atomics (mips/mipsel). It relies on
+# FindMBEDTLS.cmake, which cmake/ provides in this tree. Keep RE_LIBS intact:
+# replacing it with pkg-config flags would drop mbedTLS and libatomic.
 
 list(APPEND RE_DEFINITIONS
   VERSION="${PROJECT_VERSION_FULL}"
