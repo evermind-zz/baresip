@@ -1,6 +1,7 @@
 /**
  * @file netaudio.c  Authenticated UDP audio transport for baresip
  */
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,6 +26,15 @@
 #define TCP_AUDIO_MAX_FRAME 2048u
 #define TCP_AUDIO_SOCKBUF (16u * 1024u)
 
+/* One accepted TCP audio connection. Refcounted: shutdown() unblocks users
+ * immediately, but the fd is closed only when the last reference is gone, so
+ * an fd number can never be reused while a worker still holds it. */
+struct tcp_client {
+    int fd;
+    unsigned refs;
+    bool dead;
+};
+
 static struct {
     uint8_t session_id[CF_SESSION_ID_LEN];
     uint8_t tx_key[CF_KEY_LEN];
@@ -32,16 +42,17 @@ static struct {
     bool has_session;
     int sock;
     struct sockaddr_storage peer;
-    bool peer_set;
+    _Atomic bool peer_set;
     uint16_t port;
     uint64_t tx_seq;
     struct cf_replay rx_replay;
     /* TCP audio transport (optional fallback). Single client: a new
        connection replaces the previous one. */
     int tcp_listen;
-    int tcp_client;
+    struct tcp_client *tcp_client;   /* guarded by client_mtx */
+    mtx_t client_mtx;
     thrd_t tcp_accept_thr;
-    bool tcp_accept_run;
+    _Atomic bool tcp_accept_run;
     bool tcp_accept_started;
     uint16_t tcp_port;
 } g_session;
@@ -53,15 +64,105 @@ static struct auplay *auplay;
 
 /* ---- TCP audio transport (optional fallback) ---- */
 
+static void tcp_client_destroy(struct tcp_client *c)
+{
+    shutdown(c->fd, SHUT_RDWR);
+    close(c->fd);
+    free(c);
+}
+
+static void tcp_client_release(struct tcp_client *c)
+{
+    bool destroy = false;
+
+    if (!c)
+        return;
+    mtx_lock(&g_session.client_mtx);
+    if (--c->refs == 0 && c->dead)
+        destroy = true;
+    mtx_unlock(&g_session.client_mtx);
+    if (destroy)
+        tcp_client_destroy(c);
+}
+
+/* Take a reference for the duration of one read/write. */
+static struct tcp_client *tcp_client_acquire(void)
+{
+    struct tcp_client *c;
+
+    mtx_lock(&g_session.client_mtx);
+    c = g_session.tcp_client;
+    if (c)
+        c->refs++;
+    mtx_unlock(&g_session.client_mtx);
+    return c;
+}
+
+/* Drop the global reference. shutdown() unblocks blocked workers; the fd is
+ * closed by whoever releases the last reference. */
+static void tcp_client_kill(void)
+{
+    struct tcp_client *c;
+
+    mtx_lock(&g_session.client_mtx);
+    c = g_session.tcp_client;
+    g_session.tcp_client = NULL;
+    if (c)
+        c->dead = true;
+    mtx_unlock(&g_session.client_mtx);
+    if (!c)
+        return;
+    shutdown(c->fd, SHUT_RDWR);
+    tcp_client_release(c);
+}
+
+/* A worker saw an error. Only tear down the connection if it is still the
+ * current one; a stale error must not affect a fresh connection. */
+static void tcp_client_fail(struct tcp_client *c)
+{
+    bool kill = false;
+
+    mtx_lock(&g_session.client_mtx);
+    if (g_session.tcp_client == c) {
+        g_session.tcp_client = NULL;
+        c->dead = true;
+        kill = true;
+    }
+    mtx_unlock(&g_session.client_mtx);
+    if (kill) {
+        shutdown(c->fd, SHUT_RDWR);
+        tcp_client_release(c);   /* the global reference */
+    }
+}
+
+static void tcp_client_install(int fd)
+{
+    struct tcp_client *c = calloc(1, sizeof(*c));
+    struct tcp_client *old;
+
+    if (!c) {
+        close(fd);
+        return;
+    }
+    c->fd = fd;
+    c->refs = 1;   /* the global reference */
+
+    mtx_lock(&g_session.client_mtx);
+    old = g_session.tcp_client;
+    g_session.tcp_client = c;
+    if (old)
+        old->dead = true;
+    mtx_unlock(&g_session.client_mtx);
+
+    if (old) {
+        shutdown(old->fd, SHUT_RDWR);
+        tcp_client_release(old);
+    }
+}
+
 static void netaudio_tcp_drop_client(void)
 {
-    int fd = g_session.tcp_client;
-    if (fd < 0)
-        return;
-    /* Invalidate first so workers using this fd stop touching it. */
-    g_session.tcp_client = -1;
-    shutdown(fd, SHUT_RDWR);
-    close(fd);
+    tcp_client_kill();
 }
 
 /* Blocking read of exactly n bytes. Teardown unblocks it via shutdown(). */
@@ -75,18 +176,6 @@ static int tcp_read_full(int fd, uint8_t *buf, size_t n)
         n -= (size_t)r;
     }
     return 0;
-}
-
-/* Drop the TCP client, but only if it is still the given fd.
- * Workers use this so a stale error cannot kill a fresh connection
- * accepted in the meantime. The fd is closed to avoid leaking it. */
-static void netaudio_tcp_invalidate(int fd)
-{
-    if (fd < 0 || g_session.tcp_client != fd)
-        return;
-    g_session.tcp_client = -1;
-    shutdown(fd, SHUT_RDWR);
-    close(fd);
 }
 
 /* Read one length-prefixed audio frame: [len:2 BE][frame].
@@ -132,13 +221,13 @@ static int netaudio_tcp_send_frame(int fd, const uint8_t *frame, size_t len)
 static int netaudio_tcp_accept_loop(void *arg)
 {
     (void)arg;
-    while (g_session.tcp_accept_run) {
+    while (atomic_load_explicit(&g_session.tcp_accept_run, memory_order_relaxed)) {
         struct sockaddr_storage from;
         socklen_t flen = sizeof(from);
         int fd = accept(g_session.tcp_listen,
                         (struct sockaddr *)&from, &flen);
         if (fd < 0) {
-            if (g_session.tcp_accept_run)
+            if (atomic_load_explicit(&g_session.tcp_accept_run, memory_order_relaxed))
                 usleep(10000);
             continue;
         }
@@ -151,8 +240,7 @@ static int netaudio_tcp_accept_loop(void *arg)
             setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufsz, sizeof(bufsz));
         }
         /* Single client: a new connection replaces the previous one. */
-        netaudio_tcp_drop_client();
-        g_session.tcp_client = fd;
+        tcp_client_install(fd);
         fprintf(stderr, "netaudio: tcp audio client connected\n");
     }
     return 0;
@@ -180,10 +268,10 @@ static int netaudio_tcp_ensure_listen(uint16_t port)
         g_session.tcp_listen = -1;
         return -1;
     }
-    g_session.tcp_accept_run = true;
+    atomic_store_explicit(&g_session.tcp_accept_run, true, memory_order_relaxed);
     if (thrd_create(&g_session.tcp_accept_thr, netaudio_tcp_accept_loop,
                     NULL) != thrd_success) {
-        g_session.tcp_accept_run = false;
+        atomic_store_explicit(&g_session.tcp_accept_run, false, memory_order_relaxed);
         close(g_session.tcp_listen);
         g_session.tcp_listen = -1;
         return -1;
@@ -289,18 +377,21 @@ static int src_thread(void *arg) {
     while (re_atomic_rlx(&st->run)) {
         struct sockaddr_storage from;
         socklen_t flen = sizeof(from);
-        int tcp_fd = g_session.tcp_client;
+        struct tcp_client *tc = tcp_client_acquire();
+        bool via_tcp = tc != NULL;
         ssize_t n;
-        if (tcp_fd >= 0) {
+        if (tc) {
             /* TCP transport: one length-prefixed frame per read. */
-            n = netaudio_tcp_read_frame(tcp_fd, pkt, sizeof(pkt));
+            n = netaudio_tcp_read_frame(tc->fd, pkt, sizeof(pkt));
             if (n < 0) {
-                /* Connection lost; invalidate only if still ours and
-                   fall back to UDP until the client reconnects. */
-                netaudio_tcp_invalidate(tcp_fd);
+                /* Connection lost; only tears down this connection if it
+                   is still the current one. */
+                tcp_client_fail(tc);
+                tcp_client_release(tc);
                 usleep(1000);
                 continue;
             }
+            tcp_client_release(tc);
         }
         else {
             n = recvfrom(g_session.sock, pkt, sizeof(pkt), 0,
@@ -319,12 +410,12 @@ static int src_thread(void *arg) {
             continue;
         if (ptlen != CF_AUDIO_PAYLOAD) continue;
         if (!cf_replay_accept(&g_session.rx_replay, seq)) continue;
-        if (tcp_fd < 0) {
+        if (!via_tcp) {
             /* Re-latch on every authenticated packet so a peer address change
                (NAT rebinding, client restart) is picked up automatically.
                On TCP the connection itself is the peer. */
             memcpy(&g_session.peer, &from, sizeof(from));
-            g_session.peer_set = true;
+            atomic_store_explicit(&g_session.peer_set, true, memory_order_relaxed);
         }
         static unsigned rxcount = 0;
         if (++rxcount % 50 == 0) fprintf(stderr, "netaudio: rx %u packets\\n", rxcount);
@@ -396,7 +487,10 @@ static int play_thread(void *arg) {
                  st->prm.srate, st->prm.ch);
     while (re_atomic_rlx(&st->run)) {
         st->wh(&af, st->arg);
-        if (!g_session.peer_set && g_session.tcp_client < 0) {
+        struct tcp_client *probe = tcp_client_acquire();
+        bool have_tcp = probe != NULL;
+        tcp_client_release(probe);
+        if (!have_tcp && !atomic_load_explicit(&g_session.peer_set, memory_order_relaxed)) {
             /* No route to the dialer on either transport yet. */
             usleep(20000);
             continue;
@@ -415,18 +509,15 @@ static int play_thread(void *arg) {
                        payload, CF_AUDIO_PAYLOAD, pkt, sizeof(pkt),
                        &total) != 0)
             continue;
-        {
-            int tcp_fd = g_session.tcp_client;
-            if (tcp_fd >= 0) {
-                if (netaudio_tcp_send_frame(tcp_fd, pkt, total) != 0) {
-                    /* Connection lost; invalidate only if still ours. */
-                    netaudio_tcp_invalidate(tcp_fd);
-                }
-            }
-            else if (g_session.peer_set) {
-                sendto(g_session.sock, pkt, total, 0,
-                       (struct sockaddr *)&g_session.peer, sizeof(g_session.peer));
-            }
+        struct tcp_client *tc = tcp_client_acquire();
+        if (tc) {
+            if (netaudio_tcp_send_frame(tc->fd, pkt, total) != 0)
+                tcp_client_fail(tc);
+            tcp_client_release(tc);
+        }
+        else if (atomic_load_explicit(&g_session.peer_set, memory_order_relaxed)) {
+            sendto(g_session.sock, pkt, total, 0,
+                   (struct sockaddr *)&g_session.peer, sizeof(g_session.peer));
         }
         static unsigned txcount = 0;
         if (++txcount % 50 == 0) fprintf(stderr, "netaudio: tx %u packets\\n", txcount);
@@ -463,8 +554,10 @@ static int netaudio_init(void) {
     if (sodium_init() < 0) return -1;
     g_session.sock = -1;
     g_session.tcp_listen = -1;
-    g_session.tcp_client = -1;
-    g_session.tcp_accept_run = false;
+    g_session.tcp_client = NULL;
+    if (mtx_init(&g_session.client_mtx, mtx_plain) != thrd_success)
+        return -1;
+    atomic_store_explicit(&g_session.tcp_accept_run, false, memory_order_relaxed);
     g_session.tcp_accept_started = false;
     g_session.tcp_port = 0;
     g_session.port = CF_DEFAULT_PORT;
@@ -493,7 +586,7 @@ static int netaudio_init(void) {
 static int netaudio_close(void) {
     ausrc = mem_deref(ausrc);
     auplay = mem_deref(auplay);
-    g_session.tcp_accept_run = false;
+    atomic_store_explicit(&g_session.tcp_accept_run, false, memory_order_relaxed);
     if (g_session.tcp_listen >= 0) {
         /* Unblock the accept thread, then join it. */
         shutdown(g_session.tcp_listen, SHUT_RDWR);
