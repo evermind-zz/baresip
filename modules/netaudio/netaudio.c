@@ -209,9 +209,16 @@ static int netaudio_tcp_send_frame(int fd, const uint8_t *frame, size_t len)
     left = 2 + len;
     off = 0;
     while (left > 0) {
-        ssize_t w = send(fd, tmp + off, left, MSG_NOSIGNAL);
-        if (w <= 0)
+        ssize_t w = send(fd, tmp + off, left, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w <= 0) {
+            if ((errno == EAGAIN || errno == EWOULDBLOCK) && off == 0) {
+                /* Socket buffer full before anything was written: drop the
+                   frame (real-time audio is better lost than delayed) and
+                   keep the connection. */
+                return 0;
+            }
             return -1;
+        }
         off += (size_t)w;
         left -= (size_t)w;
     }
@@ -476,6 +483,34 @@ static void auplay_destructor(void *arg) {
     mem_deref(st->sampv);
 }
 
+/* Sleep until the next 20 ms deadline on the monotonic clock. Using absolute
+ * deadlines keeps the frame rate from drifting with scheduling jitter. */
+static void pace_frame(struct timespec *next)
+{
+    struct timespec now;
+    long long diff_ns;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    diff_ns = (long long)(next->tv_sec - now.tv_sec) * 1000000000LL
+        + (long long)next->tv_nsec - (long long)now.tv_nsec;
+    if (diff_ns > 0) {
+        struct timespec rel = {
+            diff_ns / 1000000000LL,
+            diff_ns % 1000000000LL
+        };
+        nanosleep(&rel, NULL);
+    }
+    else if (diff_ns < -1000000000LL) {
+        /* A long stall: resynchronise instead of bursting frames. */
+        *next = now;
+    }
+    next->tv_nsec += 20000000L;
+    if (next->tv_nsec >= 1000000000L) {
+        next->tv_nsec -= 1000000000L;
+        next->tv_sec++;
+    }
+}
+
 static int play_thread(void *arg) {
     struct auplay_st *st = arg;
     int num_frames = st->prm.srate * st->prm.ptime / 1000;
@@ -483,8 +518,10 @@ static int play_thread(void *arg) {
     st->sampc = num_frames * st->prm.ch * 2;
     st->sampv = mem_zalloc(st->sampc, NULL);
     struct auframe af;
+    struct timespec next;
     auframe_init(&af, st->prm.fmt, st->sampv, num_frames * st->prm.ch,
                  st->prm.srate, st->prm.ch);
+    clock_gettime(CLOCK_MONOTONIC, &next);
     while (re_atomic_rlx(&st->run)) {
         st->wh(&af, st->arg);
         struct tcp_client *probe = tcp_client_acquire();
