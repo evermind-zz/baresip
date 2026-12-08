@@ -269,9 +269,9 @@ static void ctrl_install_audio_session_with_keys(struct ctrl_st *st,
 		re_snprintf(mod_path, sizeof(mod_path), "%r/netaudio.so", &pl_path);
 	else
 		re_snprintf(mod_path, sizeof(mod_path), "netaudio.so");
-	void *h = dlopen(mod_path, RTLD_NOW | RTLD_GLOBAL);
+	void *h = dlopen(mod_path, RTLD_NOW | RTLD_LOCAL);
 	if (!h)
-		h = dlopen("netaudio.so", RTLD_NOW | RTLD_GLOBAL);
+		h = dlopen("netaudio.so", RTLD_NOW | RTLD_LOCAL);
 	if (h) {
 		typedef int (*set_fn)(const uint8_t *, const uint8_t *,
 				      const uint8_t *, uint16_t);
@@ -584,13 +584,9 @@ static bool command_handler(struct mbuf *mb, void *arg)
 		else {
 			/* Legacy mode: random keys, sent as hex in the clear. */
 			uint8_t tx[CF_KEY_LEN], rx[CF_KEY_LEN];
-			FILE *f = fopen("/dev/urandom", "rb");
-			if (f) {
-				fread(sid, 1, CF_SESSION_ID_LEN, f);
-				fread(tx, 1, CF_KEY_LEN, f);
-				fread(rx, 1, CF_KEY_LEN, f);
-				fclose(f);
-			}
+			randombytes_buf(sid, CF_SESSION_ID_LEN);
+			randombytes_buf(tx, CF_KEY_LEN);
+			randombytes_buf(rx, CF_KEY_LEN);
 			ctrl_install_audio_session_with_keys(st, sid, tx, rx,
 							     (uint16_t)port);
 			for (unsigned int i = 0; i < CF_KEY_LEN; i++) {
@@ -603,7 +599,9 @@ static bool command_handler(struct mbuf *mb, void *arg)
 			snprintf(sidh + i * 2u, 3, "%02x", sid[i]);
 
 		struct odict *od2 = NULL;
-		odict_alloc(&od2, 8);
+		err = odict_alloc(&od2, 8);
+		if (err)
+			goto out;
 		odict_entry_add(od2, "response", ODICT_BOOL, true);
 		odict_entry_add(od2, "ok", ODICT_BOOL, true);
 		odict_entry_add(od2, "session_id", ODICT_STRING, sidh);
@@ -620,8 +618,10 @@ static bool command_handler(struct mbuf *mb, void *arg)
 		mbuf_init(resp);
 		resp->pos = NETSTRING_HEADER_SIZE;
 		struct re_printf pf2 = {print_handler, resp};
-		json_encode_odict(&pf2, od2);
+		err = json_encode_odict(&pf2, od2);
 		mem_deref(od2);
+		if (err)
+			goto out;
 
 		resp->pos = NETSTRING_HEADER_SIZE;
 		info("ctrl_tcp: sending get_audio_session response");
@@ -658,7 +658,9 @@ static bool command_handler(struct mbuf *mb, void *arg)
 		}
 
 		struct odict *od3 = NULL;
-		odict_alloc(&od3, 8);
+		err = odict_alloc(&od3, 8);
+		if (err)
+			goto out;
 		odict_entry_add(od3, "response", ODICT_BOOL, true);
 		odict_entry_add(od3, "ok", ODICT_BOOL, true);
 		odict_entry_add(od3, "has_call", ODICT_BOOL, active != NULL);
@@ -684,8 +686,10 @@ static bool command_handler(struct mbuf *mb, void *arg)
 		mbuf_init(resp);
 		resp->pos = NETSTRING_HEADER_SIZE;
 		struct re_printf pf3 = {print_handler, resp};
-		json_encode_odict(&pf3, od3);
+		err = json_encode_odict(&pf3, od3);
 		mem_deref(od3);
+		if (err)
+			goto out;
 
 		resp->pos = NETSTRING_HEADER_SIZE;
 		err = ctrl_send_frame(st, resp);
@@ -927,7 +931,8 @@ static int ctrl_init(void)
 	if (!aead && password[0] == '\0')
 		warning("ctrl_tcp: no ctrl_tcp_pass configured, empty password"
 			" is accepted\n");
-	if (aead && sodium_init() < 0) {
+	/* Needed for AEAD, the constant-time compare and randombytes_buf(). */
+	if (sodium_init() < 0) {
 		warning("ctrl_tcp: sodium_init failed, AEAD disabled\n");
 		aead = false;
 	}
