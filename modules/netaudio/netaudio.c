@@ -599,6 +599,10 @@ static int netaudio_close(void) {
     }
     netaudio_tcp_drop_client();
     if (g_session.sock >= 0) close(g_session.sock);
+    g_session.has_session = false;
+    sodium_memzero(g_session.session_id, sizeof(g_session.session_id));
+    sodium_memzero(g_session.tx_key, sizeof(g_session.tx_key));
+    sodium_memzero(g_session.rx_key, sizeof(g_session.rx_key));
     return 0;
 }
 
