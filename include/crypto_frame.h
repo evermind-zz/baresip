@@ -22,16 +22,27 @@
 #include <sodium.h>
 
 #define CF_VERSION          1u
+#define CF_VERSION_LEN      1u
+#define CF_BITS_PER_BYTE    8u
+#define CF_PORT_MAX         65535u
+#define CF_X25519_CLAMP_LOW 248u
+#define CF_X25519_CLAMP_HIGH 127u
+#define CF_X25519_SET_BIT   64u
 #define CF_SESSION_ID_LEN   16u
 #define CF_SEQ_LEN          8u
 #define CF_TS_LEN           8u
 #define CF_TAG_LEN          16u
 #define CF_KEY_LEN          32u
 #define CF_NONCE_LEN        12u
-#define CF_HEADER_LEN       (1u + CF_SESSION_ID_LEN + CF_SEQ_LEN + CF_TS_LEN)
+#define CF_HEADER_LEN       (CF_VERSION_LEN + CF_SESSION_ID_LEN + CF_SEQ_LEN + CF_TS_LEN)
+#define CF_AUDIO_RATE       8000u
+#define CF_AUDIO_PTIME_MS   20u
 #define CF_AUDIO_PAYLOAD    160u
 #define CF_DEFAULT_PORT     5000u
+#define CF_HEX_CHARS        3u   /* two hex digits + NUL */
+#define CF_HEX_STEP         2u   /* bytes between hex digits */
 #define CF_REPLAY_WINDOW    128u
+#define CF_REPLAY_BYTES     (CF_REPLAY_WINDOW / CF_BITS_PER_BYTE)
 
 #define CF_LABEL_CTRL_C2S   "ctrl_c2s"
 #define CF_LABEL_CTRL_S2C   "ctrl_s2c"
@@ -40,30 +51,35 @@
 
 /* X25519 bootstrap: password-derived key authenticates the server's
  * ephemeral public key. Kept in sync with baresip-dialer/src/crypto.rs. */
+#define CF_X25519_KEY_LEN     32u
 #define CF_KX_SALT            "baresip-kx-salt"
 #define CF_KX_INFO            "kx_auth"
 #define CF_KX_SERVER_CONTEXT  "kx-server"
-#define CF_KX_PUB_LEN         32u
+#define CF_KX_PUB_LEN         CF_X25519_KEY_LEN
 #define CF_KX_TAG_LEN         32u
 
-static inline void cf_store64_be(uint8_t *p, uint64_t v)
+/* Serialise `len` bytes of a big-endian value. The length always comes from
+ * the protocol field being written (CF_SEQ_LEN, CF_TS_LEN, ...), never from a
+ * generic word size. */
+static inline void cf_store_be(uint8_t *p, size_t len, uint64_t v)
 {
-	for (unsigned int i = 0; i < CF_SEQ_LEN; i++)
-		p[CF_SEQ_LEN - 1u - i] = (uint8_t)(v >> (8u * i));
+	for (size_t i = 0; i < len; i++)
+		p[len - 1u - i] = (uint8_t)(v >> (CF_BITS_PER_BYTE * i));
 }
 
-static inline uint64_t cf_load64_be(const uint8_t *p)
+static inline uint64_t cf_load_be(const uint8_t *p, size_t len)
 {
 	uint64_t v = 0;
-	for (unsigned int i = 0; i < CF_SEQ_LEN; i++)
-		v = (v << 8) | p[i];
+
+	for (size_t i = 0; i < len; i++)
+		v = (v << CF_BITS_PER_BYTE) | p[i];
 	return v;
 }
 
 static inline void cf_nonce(uint64_t seq, uint8_t nonce[CF_NONCE_LEN])
 {
 	memset(nonce, 0, CF_NONCE_LEN);
-	cf_store64_be(nonce, seq);
+	cf_store_be(nonce, CF_SEQ_LEN, seq);
 }
 
 /** Derive one 256-bit channel key from the PSK and session id. */
@@ -104,8 +120,8 @@ static inline int cf_encrypt(const uint8_t key[CF_KEY_LEN],
 
 	out[0] = (uint8_t)CF_VERSION;
 	memcpy(out + 1, sid, CF_SESSION_ID_LEN);
-	cf_store64_be(out + 1u + CF_SESSION_ID_LEN, seq);
-	cf_store64_be(out + 1u + CF_SESSION_ID_LEN + CF_SEQ_LEN, ts);
+	cf_store_be(out + 1u + CF_SESSION_ID_LEN, CF_SEQ_LEN, seq);
+	cf_store_be(out + 1u + CF_SESSION_ID_LEN + CF_SEQ_LEN, CF_TS_LEN, ts);
 	cf_nonce(seq, nonce);
 
 	if (crypto_aead_chacha20poly1305_ietf_encrypt(
@@ -137,9 +153,10 @@ static inline int cf_decrypt(const uint8_t key[CF_KEY_LEN],
 	if (memcmp(data + 1, sid, CF_SESSION_ID_LEN) != 0)
 		return -1;
 
-	seq = cf_load64_be(data + 1u + CF_SESSION_ID_LEN);
+	seq = cf_load_be(data + 1u + CF_SESSION_ID_LEN, CF_SEQ_LEN);
 	if (ts_out)
-		*ts_out = cf_load64_be(data + 1u + CF_SESSION_ID_LEN + CF_SEQ_LEN);
+		*ts_out = cf_load_be(data + 1u + CF_SESSION_ID_LEN + CF_SEQ_LEN,
+				     CF_TS_LEN);
 	if (pt_size < datalen - CF_HEADER_LEN - CF_TAG_LEN)
 		return -1;
 
@@ -195,7 +212,7 @@ static inline void cf_kx_server_tag(const uint8_t key[CF_KEY_LEN],
 struct cf_replay {
 	uint64_t highest;
 	bool have;
-	uint8_t bitmap[CF_REPLAY_WINDOW / 8u];
+	uint8_t bitmap[CF_REPLAY_BYTES];
 };
 
 static inline void cf_replay_reset(struct cf_replay *r)
@@ -242,9 +259,11 @@ static inline bool cf_replay_accept(struct cf_replay *r, uint64_t seq)
 	diff = h - seq;
 	if (diff >= CF_REPLAY_WINDOW)
 		return false;
-	if (r->bitmap[diff / 8u] & (1u << (diff % 8u)))
+	if (r->bitmap[diff / CF_BITS_PER_BYTE] &
+	    (1u << (diff % CF_BITS_PER_BYTE)))
 		return false;
-	r->bitmap[diff / 8u] |= (uint8_t)(1u << (diff % 8u));
+	r->bitmap[diff / CF_BITS_PER_BYTE] |=
+		(uint8_t)(1u << (diff % CF_BITS_PER_BYTE));
 	return true;
 }
 
