@@ -3,7 +3,29 @@
 Fork-specific changes on top of upstream baresip. Upstream history stays in
 [CHANGELOG.md](CHANGELOG.md).
 
-## Unreleased (based on v4.13.0)
+## Unreleased (for the upcoming comeback-phone 0.4.0)
+
+### Changed
+- `ctrl_tcp`: the encrypted control layer moved to `ctrl_tcp_auth.c`.
+  `ctrl_tcp.c` keeps only hooks (decrypt, command dispatch, send, connection
+  lifecycle); the auth state, X25519 bootstrap, AEAD keys, `get_audio_session`
+  and `get_call_state` and their constants live in the new file.
+- `netaudio`: session keys, peer address, replay window and the transmit
+  sequence are guarded by a mutex, and a TCP client is only promoted to active
+  after its first frame authenticates.
+- `crypto_frame`: the big-endian helpers serialise with the protocol field
+  length (`CF_SEQ_LEN`, `CF_TS_LEN`) instead of a word size.
+- Build: `netaudio` is registered on Linux only (it uses POSIX sockets and
+  `MSG_NOSIGNAL`).
+
+### Fixed
+- `ctrl_tcp`: connections that do not authenticate within 10 s are dropped.
+- `ctrl_tcp`: passwords that do not fit the 256-byte buffer are rejected
+  instead of silently truncated, derived keys are wiped on connection teardown,
+  and the netaudio symbol is resolved once instead of leaking a `dlopen`
+  reference per re-authentication.
+
+## Released with b1681dd4 (compatible with comeback-phone v0.3.0)
 
 ### Added
 - `ctrl_tcp`: ChaCha20-Poly1305 encryption of the control channel with an
