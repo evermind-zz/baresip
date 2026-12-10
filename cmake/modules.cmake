@@ -87,6 +87,11 @@ set(MODULES
   CACHE STRING "List of modules like 'turn;pipewire;alsa'"
 )
 
+# netaudio uses POSIX sockets and MSG_NOSIGNAL; it is Linux-only.
+if(NOT UNIX OR APPLE)
+  list(REMOVE_ITEM MODULES netaudio)
+endif()
+
 
 if(DEFINED EXTRA_MODULES)
   list(APPEND MODULES ${EXTRA_MODULES})
