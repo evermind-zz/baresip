@@ -6,6 +6,7 @@
 
 #include <re.h>
 #include <baresip.h>
+#include <sodium.h>
 
 #include "tcp_netstring.h"
 #include "comeback_phone/ctrl_tcp_comeback_phone.h"
@@ -141,6 +142,8 @@ static int encode_response(int cmd_error, struct mbuf *resp, const char *token)
 	if (resp->pos == NETSTRING_HEADER_SIZE)
 	{
 		buf = mem_alloc(1, NULL);
+		if (!buf)
+			return ENOMEM;
 		buf[0] = '\0';
 	}
 	else
@@ -200,6 +203,9 @@ static bool command_handler(struct mbuf *mb, void *arg)
 	int err;
 	bool handled = false;
 
+	if (!resp)
+		return true;
+
 	err = ctrl_tcp_comeback_phone_prepare(st->custom, mb, &dec);
 	if (err) {
 		warning("ctrl_tcp: decrypt failed (%m)\n", err);
@@ -258,6 +264,9 @@ static bool command_handler(struct mbuf *mb, void *arg)
 	}
 
  out:
+	/* AEAD plaintext can contain the AUTH password. */
+	if (dec)
+		sodium_memzero(mbuf_buf(dec), mbuf_get_left(dec));
 	mem_deref(dec);
 	mem_deref(resp);
 	mem_deref(od);
@@ -313,11 +322,14 @@ static void event_handler(enum bevent_ev ev, struct bevent *event, void *arg)
 	int err;
 	(void)ev;
 
+	if (!buf)
+		return;
+
 	buf->pos = NETSTRING_HEADER_SIZE;
 
 	err = odict_alloc(&od, 8);
 	if (err)
-		return;
+		goto out;
 
 	err = odict_entry_add(od, "event", ODICT_BOOL, true);
 	err |= bevent_odict_encode(od, event);
@@ -356,11 +368,14 @@ static void message_handler(struct ua *ua, const struct pl *peer,
 	struct odict *od = NULL;
 	int err;
 
+	if (!buf)
+		return;
+
 	buf->pos = NETSTRING_HEADER_SIZE;
 
 	err = odict_alloc(&od, 8);
 	if (err)
-		return;
+		goto out;
 
 	err  = odict_entry_add(od, "message", ODICT_BOOL, true);
 	err |= message_encode_dict(od, ua_account(ua), peer, ctype, body);

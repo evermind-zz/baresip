@@ -6,15 +6,19 @@ Fork-specific changes on top of upstream baresip. Upstream history stays in
 ## Unreleased (for the upcoming comeback-phone 0.4.0)
 
 ### Changed
-- `ctrl_tcp`: the encrypted control layer moved to `ctrl_tcp_auth.c`.
+- `ctrl_tcp`: the encrypted control layer moved to `comeback_phone/ctrl_tcp_auth.c`.
   `ctrl_tcp.c` keeps only hooks (decrypt, command dispatch, send, connection
   lifecycle); the auth state, X25519 bootstrap, AEAD keys, `get_audio_session`
   and `get_call_state` and their constants live in the new file.
+- `ctrl_tcp`: JSON names, netstring response encoding and hex formatting now
+  live in `comeback_phone/ctrl_tcp_wire.c`/`comeback_phone/ctrl_tcp_wire.h` and are shared by the auth,
+  audio and custom modules instead of being copied into each file.
 - `netaudio`: session keys, peer address, replay window and the transmit
   sequence are guarded by a mutex, and a TCP client is only promoted to active
   after its first frame authenticates.
 - `crypto_frame`: the big-endian helpers serialise with the protocol field
-  length (`CF_SEQ_LEN`, `CF_TS_LEN`) instead of a word size.
+  length (`CF_SEQ_LEN`, `CF_TS_LEN`) instead of a word size. The TCP audio
+  length prefix and frame cap are shared with comeback-phone.
 - Build: `netaudio` is registered on Linux only (it uses POSIX sockets and
   `MSG_NOSIGNAL`).
 
@@ -24,6 +28,15 @@ Fork-specific changes on top of upstream baresip. Upstream history stays in
   instead of silently truncated, derived keys are wiped on connection teardown,
   and the netaudio symbol is resolved once instead of leaking a `dlopen`
   reference per re-authentication.
+- `ctrl_tcp`: decrypted control payloads are zeroized after parsing, and the
+  audio session is only readable by an authenticated connection.
+- `netaudio`: TCP audio frame reads have a bounded deadline, so a pending
+  unauthenticated connection or a peer that trickles bytes cannot block the
+  audio receive thread; pending clients are dropped on their first invalid
+  frame and never promoted by a UDP packet.
+- `netaudio`: `get_audio_session` advertises the TCP port that netaudio
+  actually listens on, not a configured port whose listener failed or was
+  disabled.
 
 ## Released with b1681dd4 (compatible with comeback-phone v0.3.0)
 

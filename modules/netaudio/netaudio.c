@@ -7,6 +7,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <poll.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <netinet/in.h>
@@ -23,17 +25,23 @@
 
 
 /* Max TCP audio frame incl. length prefix (audio frames are ~211 bytes). */
-#define TCP_AUDIO_MAX_FRAME 2048u
+#define TCP_AUDIO_MAX_FRAME CF_TCP_AUDIO_MAX_FRAME
 #define TCP_AUDIO_SOCKBUF (16u * 1024u)
-#define TCP_AUDIO_LEN_PREFIX 2u
+#define TCP_AUDIO_LEN_PREFIX CF_TCP_AUDIO_LEN_PREFIX
 #define NET_AUDIO_BYTE_BITS CF_BITS_PER_BYTE
 #define NET_AUDIO_BYTE_MASK 0xFFu
 #define NET_AUDIO_MS_PER_SEC 1000u
+#define NET_AUDIO_NS_PER_MS 1000000LL
+#define NET_AUDIO_NS_PER_SEC 1000000000LL
 #define NET_AUDIO_PTIME_NS 20000000L          /* 20 ms */
 #define NET_AUDIO_PLAYBACK_SAMPLES (CF_AUDIO_RATE / 5u)  /* 200 ms */
 #define NET_AUDIO_ACCEPT_RETRY_US 10000
 #define NET_AUDIO_RETRY_US 1000
 #define NET_AUDIO_RECV_TIMEOUT_US 50000
+#define NET_AUDIO_TCP_PENDING_TIMEOUT_MS 500
+/* A hold can pause the microphone stream; keep an authenticated connection
+ * long enough to survive it, but still fall back to UDP after a real stall. */
+#define NET_AUDIO_TCP_ACTIVE_TIMEOUT_MS 10000
 #define NET_AUDIO_LISTEN_BACKLOG 1
 
 /* One accepted TCP audio connection. Refcounted: shutdown() unblocks users
@@ -216,8 +224,6 @@ static bool tcp_client_promote(struct tcp_client *c)
         shutdown(old->fd, SHUT_RDWR);
         tcp_client_release(old);
     }
-    if (ok)
-        fprintf(stderr, "netaudio: tcp audio client verified\n");
     return ok;
 }
 
@@ -275,11 +281,55 @@ static void netaudio_tcp_drop_client(void)
     tcp_client_kill();
 }
 
-/* Blocking read of exactly n bytes. Teardown unblocks it via shutdown(). */
-static int tcp_read_full(int fd, uint8_t *buf, size_t n)
+/* Remaining time until an absolute monotonic deadline, in milliseconds.
+ * Returns -1 once the deadline has passed. */
+static int tcp_deadline_remaining_ms(const struct timespec *deadline)
 {
+    struct timespec now;
+    long long diff_ns;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return -1;
+    diff_ns = (long long)(deadline->tv_sec - now.tv_sec) * NET_AUDIO_NS_PER_SEC
+        + (long long)deadline->tv_nsec - (long long)now.tv_nsec;
+    if (diff_ns <= 0)
+        return -1;
+    return (int)((diff_ns + NET_AUDIO_NS_PER_MS - 1) / NET_AUDIO_NS_PER_MS);
+}
+
+/* Read exactly n bytes, bounded by the frame deadline. A peer that trickles
+ * bytes or connects without sending cannot block the audio receive thread
+ * indefinitely. Teardown also unblocks it via shutdown(). */
+static int tcp_read_full(int fd, uint8_t *buf, size_t n, int timeout_ms)
+{
+    struct timespec deadline;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0)
+        return -1;
+    deadline.tv_sec += timeout_ms / (int)NET_AUDIO_MS_PER_SEC;
+    deadline.tv_nsec += (long)(timeout_ms % (int)NET_AUDIO_MS_PER_SEC)
+        * NET_AUDIO_NS_PER_MS;
+    if (deadline.tv_nsec >= NET_AUDIO_NS_PER_SEC) {
+        deadline.tv_nsec -= NET_AUDIO_NS_PER_SEC;
+        deadline.tv_sec++;
+    }
+
     while (n > 0) {
-        ssize_t r = recv(fd, buf, n, 0);
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        int remaining_ms = tcp_deadline_remaining_ms(&deadline);
+        int pr;
+        ssize_t r;
+
+        if (remaining_ms < 0)
+            return -1;
+        pr = poll(&pfd, 1, remaining_ms);
+        if (pr < 0 && errno == EINTR)
+            continue;
+        if (pr <= 0)
+            return -1;
+        r = recv(fd, buf, n, 0);
+        if (r < 0 && errno == EINTR)
+            continue;
         if (r <= 0)
             return -1;
         buf += r;
@@ -290,17 +340,18 @@ static int tcp_read_full(int fd, uint8_t *buf, size_t n)
 
 /* Read one length-prefixed audio frame: [len:2 BE][frame].
  * Returns frame length on success, -1 on timeout/error. */
-static int netaudio_tcp_read_frame(int fd, uint8_t *out, size_t out_size)
+static int netaudio_tcp_read_frame(int fd, uint8_t *out, size_t out_size,
+                                   int timeout_ms)
 {
     uint8_t hdr[TCP_AUDIO_LEN_PREFIX];
     uint16_t len;
 
-    if (tcp_read_full(fd, hdr, sizeof(hdr)) != 0)
+    if (tcp_read_full(fd, hdr, sizeof(hdr), timeout_ms) != 0)
         return -1;
     len = (uint16_t)((hdr[0] << NET_AUDIO_BYTE_BITS) | hdr[1]);
     if (len == 0 || len > TCP_AUDIO_MAX_FRAME || len > out_size)
         return -1;
-    if (tcp_read_full(fd, out, len) != 0)
+    if (tcp_read_full(fd, out, len, timeout_ms) != 0)
         return -1;
     return (int)len;
 }
@@ -320,6 +371,8 @@ static int netaudio_tcp_send_frame(int fd, const uint8_t *frame, size_t len)
     off = 0;
     while (left > 0) {
         ssize_t w = send(fd, tmp + off, left, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (w < 0 && errno == EINTR)
+            continue;
         if (w <= 0) {
             if ((errno == EAGAIN || errno == EWOULDBLOCK) && off == 0) {
                 /* Socket buffer full before anything was written: drop the
@@ -476,6 +529,10 @@ uint16_t netaudio_port(void) {
     return port ? port : CF_DEFAULT_PORT;
 }
 
+uint16_t netaudio_tcp_port(void) {
+    return g_session.tcp_port;
+}
+
 /* ---- ausrc ---- */
 struct ausrc_st {
     thrd_t thread;
@@ -504,6 +561,8 @@ static int src_thread(void *arg) {
     if (num_frames <= 0) num_frames = CF_AUDIO_PAYLOAD;
     st->sampc = num_frames * st->prm.ch * 2;
     st->sampv = mem_zalloc(st->sampc, NULL);
+    if (!st->sampv)
+        return ENOMEM;
     uint64_t frames = 0;
     unsigned char pkt[CF_HEADER_LEN + CF_AUDIO_PAYLOAD + CF_TAG_LEN];
     while (re_atomic_rlx(&st->run)) {
@@ -511,34 +570,48 @@ static int src_thread(void *arg) {
         socklen_t flen = sizeof(from);
         struct tcp_client *tc = tcp_client_acquire();
         bool pending = false;
+        bool via_tcp = false;
+        ssize_t n = -1;
+
         if (!tc) {
             tc = tcp_pending_acquire();
             pending = tc != NULL;
         }
-        bool via_tcp = tc != NULL;
-        ssize_t n;
-        if (tc) {
-            /* TCP transport: one length-prefixed frame per read. */
-            n = netaudio_tcp_read_frame(tc->fd, pkt, sizeof(pkt));
-            if (n < 0) {
-                /* Connection lost; only tears down this connection if it
-                   is still the current one. */
-                if (pending)
-                    tcp_pending_fail(tc);
-                else
-                    tcp_client_fail(tc);
-                tcp_client_release(tc);
-                usleep(NET_AUDIO_RETRY_US);
-                continue;
+
+        if (tc && !pending) {
+            /* Verified TCP transport: one length-prefixed frame per read. */
+            via_tcp = true;
+            n = netaudio_tcp_read_frame(tc->fd, pkt, sizeof(pkt),
+                                        NET_AUDIO_TCP_ACTIVE_TIMEOUT_MS);
+        }
+        else if (tc) {
+            /* An unverified TCP connection must not starve active UDP audio.
+               Try UDP first, and only then wait for the pending frame. */
+            n = recvfrom(g_session.sock, pkt, sizeof(pkt), MSG_DONTWAIT,
+                         (struct sockaddr *)&from, &flen);
+            if (n <= 0) {
+                via_tcp = true;
+                n = netaudio_tcp_read_frame(tc->fd, pkt, sizeof(pkt),
+                                            NET_AUDIO_TCP_PENDING_TIMEOUT_MS);
             }
         }
         else {
             n = recvfrom(g_session.sock, pkt, sizeof(pkt), 0,
                          (struct sockaddr *)&from, &flen);
-            if (n <= 0) {
-                usleep(NET_AUDIO_RETRY_US);
-                continue;
+        }
+
+        if (n <= 0) {
+            if (tc) {
+                /* Connection lost or unauthenticated; only tear down this
+                   connection if it is still the current/pending one. */
+                if (pending)
+                    tcp_pending_fail(tc);
+                else
+                    tcp_client_fail(tc);
+                tcp_client_release(tc);
             }
+            usleep(NET_AUDIO_RETRY_US);
+            continue;
         }
         unsigned char pt[CF_AUDIO_PAYLOAD];
         size_t ptlen = 0;
@@ -547,8 +620,7 @@ static int src_thread(void *arg) {
 
         /* The whole validation runs under the session lock so a key or peer
          * update cannot interleave with a packet that belongs to the old
-         * session. The lock is uncontended except on session changes; no
-         * allocation happens here. */
+         * session. The critical section is fixed-size and allocation-free. */
         mtx_lock(&g_session.session_mtx);
         if (g_session.sess.valid
             && cf_decrypt(g_session.sess.rx_key, g_session.sess.session_id,
@@ -568,11 +640,18 @@ static int src_thread(void *arg) {
         }
         mtx_unlock(&g_session.session_mtx);
         if (!accepted) {
-            if (tc)
+            if (tc) {
+                /* A pending TCP connection that cannot produce an
+                   authenticated frame is not the dialer; drop it instead of
+                   letting it occupy the receive path. An invalid UDP packet
+                   must not affect the pending connection. */
+                if (pending && via_tcp)
+                    tcp_pending_fail(tc);
                 tcp_client_release(tc);
+            }
             continue;
         }
-        if (pending && !tcp_client_promote(tc)) {
+        if (pending && via_tcp && !tcp_client_promote(tc)) {
             tcp_client_release(tc);
             continue;
         }
@@ -644,22 +723,22 @@ static void pace_frame(struct timespec *next)
     long long diff_ns;
 
     clock_gettime(CLOCK_MONOTONIC, &now);
-    diff_ns = (long long)(next->tv_sec - now.tv_sec) * 1000000000LL
+    diff_ns = (long long)(next->tv_sec - now.tv_sec) * NET_AUDIO_NS_PER_SEC
         + (long long)next->tv_nsec - (long long)now.tv_nsec;
     if (diff_ns > 0) {
         struct timespec rel = {
-            diff_ns / 1000000000LL,
-            diff_ns % 1000000000LL
+            diff_ns / NET_AUDIO_NS_PER_SEC,
+            diff_ns % NET_AUDIO_NS_PER_SEC
         };
         nanosleep(&rel, NULL);
     }
-    else if (diff_ns < -1000000000LL) {
+    else if (diff_ns < -NET_AUDIO_NS_PER_SEC) {
         /* A long stall: resynchronise instead of bursting frames. */
         *next = now;
     }
     next->tv_nsec += NET_AUDIO_PTIME_NS;
-    if (next->tv_nsec >= 1000000000L) {
-        next->tv_nsec -= 1000000000L;
+    if (next->tv_nsec >= NET_AUDIO_NS_PER_SEC) {
+        next->tv_nsec -= NET_AUDIO_NS_PER_SEC;
         next->tv_sec++;
     }
 }
@@ -670,6 +749,8 @@ static int play_thread(void *arg) {
     if (num_frames <= 0) num_frames = CF_AUDIO_PAYLOAD;
     st->sampc = num_frames * st->prm.ch * 2;
     st->sampv = mem_zalloc(st->sampc, NULL);
+    if (!st->sampv)
+        return ENOMEM;
     struct auframe af;
     struct timespec next;
     auframe_init(&af, st->prm.fmt, st->sampv, num_frames * st->prm.ch,
@@ -793,13 +874,17 @@ static int netaudio_close(void) {
         shutdown(g_session.tcp_listen, SHUT_RDWR);
         close(g_session.tcp_listen);
         g_session.tcp_listen = -1;
+        g_session.tcp_port = 0;
     }
     if (g_session.tcp_accept_started) {
         thrd_join(g_session.tcp_accept_thr, NULL);
         g_session.tcp_accept_started = false;
     }
     netaudio_tcp_drop_client();
-    if (g_session.sock >= 0) close(g_session.sock);
+    if (g_session.sock >= 0) {
+        close(g_session.sock);
+        g_session.sock = -1;
+    }
     session_install(NULL, NULL, NULL, false);
     return 0;
 }

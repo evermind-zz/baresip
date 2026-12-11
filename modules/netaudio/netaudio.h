@@ -13,5 +13,6 @@ int netaudio_set_session(const uint8_t *session_id, const uint8_t *tx_key,
                          const uint8_t *rx_key, uint16_t port);
 int netaudio_clear_session(void);
 uint16_t netaudio_port(void);
+uint16_t netaudio_tcp_port(void);
 
 #endif

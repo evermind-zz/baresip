@@ -8,9 +8,9 @@ between upstream baresip code and comeback-phone-specific code.
 - Keep `modules/ctrl_tcp/ctrl_tcp.c` as close to upstream as possible.
   Only add small, obvious hooks there.
 - Put fork-specific control behaviour in dedicated files:
-  - `ctrl_tcp_auth.c`: password/authentication, X25519, AEAD, timers/backoff
-  - `ctrl_tcp_audio.c`: `netaudio` bridge and `get_audio_session`
-  - `ctrl_tcp_custom.c`: composition and other fork-specific commands
+  - `comeback_phone/ctrl_tcp_auth.c`: password/authentication, X25519, AEAD, timers/backoff
+  - `comeback_phone/ctrl_tcp_audio.c`: `netaudio` bridge and `get_audio_session`
+  - `comeback_phone/ctrl_tcp_comeback_phone.c`: composition and other fork-specific commands
 - Do not move upstream functionality into fork files merely to reduce the
   diff. The upstream file must remain recognizable for future syncs.
 - Do not reformat, rename, or introduce constants into upstream code that

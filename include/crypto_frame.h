@@ -39,6 +39,8 @@
 #define CF_AUDIO_PTIME_MS   20u
 #define CF_AUDIO_PAYLOAD    160u
 #define CF_DEFAULT_PORT     5000u
+#define CF_TCP_AUDIO_LEN_PREFIX 2u
+#define CF_TCP_AUDIO_MAX_FRAME  2048u
 #define CF_HEX_CHARS        3u   /* two hex digits + NUL */
 #define CF_HEX_STEP         2u   /* bytes between hex digits */
 #define CF_REPLAY_WINDOW    128u

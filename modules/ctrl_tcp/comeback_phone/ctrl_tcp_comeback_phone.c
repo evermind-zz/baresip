@@ -14,19 +14,9 @@
 #include "comeback_phone/ctrl_tcp_comeback_phone.h"
 #include "ctrl_tcp_auth.h"
 #include "ctrl_tcp_audio.h"
+#include "ctrl_tcp_wire.h"
 #include "tcp_netstring.h"
 
-#define CTRL_COMEBACK_PHONE_CMD_GET_AUDIO_SESSION "get_audio_session"
-#define CTRL_COMEBACK_PHONE_CMD_GET_CALL_STATE "get_call_state"
-#define CTRL_COMEBACK_PHONE_KEY_RESPONSE "response"
-#define CTRL_COMEBACK_PHONE_KEY_OK "ok"
-#define CTRL_COMEBACK_PHONE_KEY_TOKEN "token"
-#define CTRL_COMEBACK_PHONE_KEY_HAS_CALL "has_call"
-#define CTRL_COMEBACK_PHONE_KEY_CALL_STATE "call_state"
-#define CTRL_COMEBACK_PHONE_KEY_CALL_INCOMING "call_incoming"
-#define CTRL_COMEBACK_PHONE_KEY_ON_HOLD "on_hold"
-#define CTRL_COMEBACK_PHONE_KEY_PEERURI "peeruri"
-#define CTRL_COMEBACK_PHONE_KEY_CALL_ID "call_id"
 #define CTRL_COMEBACK_PHONE_ODICT_SIZE 8
 
 struct ctrl_tcp_comeback_phone {
@@ -63,22 +53,6 @@ static void comeback_phone_on_deferred_close(void *arg)
 
 /* ---- custom response helpers ---- */
 
-static int custom_print_handler(const char *p, size_t size, void *arg)
-{
-	struct mbuf *mb = arg;
-
-	return mbuf_write_mem(mb, (uint8_t *)p, size);
-}
-
-static int custom_encode_to_mbuf(struct mbuf *mb, struct odict *od)
-{
-	struct re_printf pf = {custom_print_handler, mb};
-
-	mbuf_reset(mb);
-	mb->pos = NETSTRING_HEADER_SIZE;
-	return json_encode_odict(&pf, od);
-}
-
 static int comeback_phone_get_call_state(struct ctrl_tcp_comeback_phone *custom,
 				 struct tcp_conn *tc, struct mbuf *resp,
 				 const char *tok)
@@ -110,33 +84,33 @@ static int comeback_phone_get_call_state(struct ctrl_tcp_comeback_phone *custom,
 	err = odict_alloc(&od, CTRL_COMEBACK_PHONE_ODICT_SIZE);
 	if (err)
 		return err;
-	err |= odict_entry_add(od, CTRL_COMEBACK_PHONE_KEY_RESPONSE, ODICT_BOOL, true);
-	err |= odict_entry_add(od, CTRL_COMEBACK_PHONE_KEY_OK, ODICT_BOOL, true);
-	err |= odict_entry_add(od, CTRL_COMEBACK_PHONE_KEY_HAS_CALL, ODICT_BOOL,
+	err |= odict_entry_add(od, CTRL_KEY_RESPONSE, ODICT_BOOL, true);
+	err |= odict_entry_add(od, CTRL_KEY_OK, ODICT_BOOL, true);
+	err |= odict_entry_add(od, CTRL_KEY_HAS_CALL, ODICT_BOOL,
 			       active != NULL);
 	if (active) {
 		const char *st = call_statename(active);
 		const char *peer = call_peeruri(active);
 		const char *cid = call_id(active);
-		err |= odict_entry_add(od, CTRL_COMEBACK_PHONE_KEY_CALL_STATE,
+		err |= odict_entry_add(od, CTRL_KEY_CALL_STATE,
 				       ODICT_STRING, st ? st : "UNKNOWN");
-		err |= odict_entry_add(od, CTRL_COMEBACK_PHONE_KEY_CALL_INCOMING,
+		err |= odict_entry_add(od, CTRL_KEY_CALL_INCOMING,
 				       ODICT_BOOL,
 				       call_state(active) == CALL_STATE_INCOMING);
-		err |= odict_entry_add(od, CTRL_COMEBACK_PHONE_KEY_ON_HOLD, ODICT_BOOL,
+		err |= odict_entry_add(od, CTRL_KEY_ON_HOLD, ODICT_BOOL,
 				       call_is_onhold(active));
 		if (peer)
-			err |= odict_entry_add(od, CTRL_COMEBACK_PHONE_KEY_PEERURI,
+			err |= odict_entry_add(od, CTRL_KEY_PEERURI,
 					       ODICT_STRING, peer);
 		if (cid)
-			err |= odict_entry_add(od, CTRL_COMEBACK_PHONE_KEY_CALL_ID,
+			err |= odict_entry_add(od, CTRL_KEY_CALL_ID,
 					       ODICT_STRING, cid);
 	}
 	if (tok)
-		err |= odict_entry_add(od, CTRL_COMEBACK_PHONE_KEY_TOKEN, ODICT_STRING,
+		err |= odict_entry_add(od, CTRL_KEY_TOKEN, ODICT_STRING,
 				       tok);
 	if (!err)
-		err = custom_encode_to_mbuf(resp, od);
+		err = ctrl_tcp_wire_encode_json(resp, od);
 	mem_deref(od);
 	if (err)
 		return err;
@@ -179,7 +153,7 @@ int ctrl_tcp_comeback_phone_handle(struct ctrl_tcp_comeback_phone *custom,
 	if (err || *handled)
 		return err;
 
-	if (str_cmp(cmd, CTRL_COMEBACK_PHONE_CMD_GET_AUDIO_SESSION) == 0) {
+	if (str_cmp(cmd, CTRL_CMD_GET_AUDIO_SESSION) == 0) {
 		*handled = true;
 		bool aead = ctrl_tcp_auth_get_session(custom->auth,
 						      &session) == 0;
@@ -188,6 +162,8 @@ int ctrl_tcp_comeback_phone_handle(struct ctrl_tcp_comeback_phone *custom,
 		err = ctrl_tcp_audio_handle_get_session(custom->audio,
 							sessionp, aead, resp,
 							tok);
+		if (aead)
+			sodium_memzero(&session, sizeof(session));
 		if (err)
 			return err;
 		resp->pos = NETSTRING_HEADER_SIZE;
@@ -195,7 +171,7 @@ int ctrl_tcp_comeback_phone_handle(struct ctrl_tcp_comeback_phone *custom,
 							resp);
 	}
 
-	if (str_cmp(cmd, CTRL_COMEBACK_PHONE_CMD_GET_CALL_STATE) == 0) {
+	if (str_cmp(cmd, CTRL_CMD_GET_CALL_STATE) == 0) {
 		*handled = true;
 		return comeback_phone_get_call_state(custom, tc, resp, tok);
 	}

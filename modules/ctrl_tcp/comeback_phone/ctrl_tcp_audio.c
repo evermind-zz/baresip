@@ -16,6 +16,7 @@
 
 #include "crypto_frame.h"
 #include "ctrl_tcp_audio.h"
+#include "ctrl_tcp_wire.h"
 #include "tcp_netstring.h"
 
 #ifndef STATIC
@@ -24,15 +25,6 @@
 
 #define CTRL_AUDIO_CONF_PORT "netaudio_port"
 #define CTRL_AUDIO_CONF_TCP_PORT "netaudio_tcp_port"
-#define CTRL_AUDIO_KEY_RESPONSE "response"
-#define CTRL_AUDIO_KEY_OK "ok"
-#define CTRL_AUDIO_KEY_TOKEN "token"
-#define CTRL_AUDIO_KEY_SESSION_ID "session_id"
-#define CTRL_AUDIO_KEY_SESSION_KEY_TX "session_key_tx"
-#define CTRL_AUDIO_KEY_SESSION_KEY_RX "session_key_rx"
-#define CTRL_AUDIO_KEY_UDP_PORT "udp_port"
-#define CTRL_AUDIO_KEY_TCP_PORT "tcp_port"
-#define CTRL_AUDIO_ERROR_STR_MAX 256
 #define CTRL_AUDIO_ODICT_SIZE 8
 #define CTRL_AUDIO_MODULE_PATH_MAX 256
 
@@ -40,9 +32,11 @@
 #define CTRL_AUDIO_MODULE "netaudio.so"
 #define CTRL_AUDIO_SET_SYMBOL "netaudio_set_session"
 #define CTRL_AUDIO_CLEAR_SYMBOL "netaudio_clear_session"
+#define CTRL_AUDIO_TCP_PORT_SYMBOL "netaudio_tcp_port"
 typedef int (*ctrl_tcp_audio_set_fn)(const uint8_t *, const uint8_t *,
 				     const uint8_t *, uint16_t);
 typedef int (*ctrl_tcp_audio_clear_fn)(void);
+typedef uint16_t (*ctrl_tcp_audio_tcp_port_fn)(void);
 #endif
 
 struct ctrl_tcp_audio {
@@ -51,34 +45,11 @@ struct ctrl_tcp_audio {
 #else
 	ctrl_tcp_audio_set_fn set_session;
 	ctrl_tcp_audio_clear_fn clear_session;
+	ctrl_tcp_audio_tcp_port_fn tcp_port;
 	bool resolved;
 	bool warned_missing;
 #endif
 };
-
-/* ---- response encoding ---- */
-
-static int audio_print_handler(const char *p, size_t size, void *arg)
-{
-	struct mbuf *mb = arg;
-
-	return mbuf_write_mem(mb, (uint8_t *)p, size);
-}
-
-static int audio_encode_to_mbuf(struct mbuf *mb, struct odict *od)
-{
-	struct re_printf pf = {audio_print_handler, mb};
-
-	mbuf_reset(mb);
-	mb->pos = NETSTRING_HEADER_SIZE;
-	return json_encode_odict(&pf, od);
-}
-
-static void audio_hex(char *out, const uint8_t *in, size_t len)
-{
-	for (size_t i = 0; i < len; i++)
-		snprintf(out + i * CF_HEX_STEP, CF_HEX_CHARS, "%02x", in[i]);
-}
 
 /* ---- configuration ---- */
 
@@ -92,12 +63,25 @@ static uint16_t audio_configured_port(const char *name)
 	return (uint16_t)port;
 }
 
+/* TCP audio is disabled unless netaudio_tcp_port is configured. */
+static uint16_t audio_configured_tcp_port(void)
+{
+	uint32_t port = 0;
+
+	if (conf_get_u32(conf_cur(), CTRL_AUDIO_CONF_TCP_PORT, &port) != 0)
+		return 0;
+	if (port == 0 || port > CF_PORT_MAX)
+		return 0;
+	return (uint16_t)port;
+}
+
 /* ---- netaudio lookup ---- */
 
 #ifdef STATIC
 extern int netaudio_set_session(const uint8_t *, const uint8_t *,
 				const uint8_t *, uint16_t);
 extern int netaudio_clear_session(void);
+extern uint16_t netaudio_tcp_port(void);
 #else
 static void audio_resolve(struct ctrl_tcp_audio *audio)
 {
@@ -127,6 +111,10 @@ static void audio_resolve(struct ctrl_tcp_audio *audio)
 		if (sym)
 			memcpy(&audio->clear_session, &sym,
 			       sizeof(audio->clear_session));
+		sym = dlsym(h, CTRL_AUDIO_TCP_PORT_SYMBOL);
+		if (sym)
+			memcpy(&audio->tcp_port, &sym,
+			       sizeof(audio->tcp_port));
 		/* Keep the handle open for the process lifetime. */
 	}
 	if (!audio->set_session && !audio->warned_missing) {
@@ -142,13 +130,31 @@ static void audio_install_keys(struct ctrl_tcp_audio *audio,
 			       const uint8_t tx[CF_KEY_LEN],
 			       const uint8_t rx[CF_KEY_LEN], uint16_t port)
 {
+	int err = 0;
 #ifdef STATIC
 	(void)audio;
-	(void)netaudio_set_session(sid, tx, rx, port);
+	err = netaudio_set_session(sid, tx, rx, port);
 #else
 	audio_resolve(audio);
 	if (audio->set_session)
-		audio->set_session(sid, tx, rx, port);
+		err = audio->set_session(sid, tx, rx, port);
+#endif
+	if (err)
+		warning("ctrl_tcp: netaudio_set_session failed (%d)\n", err);
+}
+
+/* Prefer the port netaudio actually listens on; a configured-but-failed TCP
+ * listener must not be advertised to the dialer. */
+static uint16_t audio_tcp_port(struct ctrl_tcp_audio *audio)
+{
+#ifdef STATIC
+	(void)audio;
+	return netaudio_tcp_port();
+#else
+	audio_resolve(audio);
+	if (audio->tcp_port)
+		return audio->tcp_port();
+	return audio_configured_tcp_port();
 #endif
 }
 
@@ -194,16 +200,18 @@ int ctrl_tcp_audio_handle_get_session(
 	struct mbuf *resp, const char *tok)
 {
 	uint16_t port = audio_configured_port(CTRL_AUDIO_CONF_PORT);
-	uint16_t tcp_port = audio_configured_port(CTRL_AUDIO_CONF_TCP_PORT);
+	uint16_t tcp_port;
 	uint8_t sid[CF_SESSION_ID_LEN];
-	char sidh[CF_SESSION_ID_LEN * CF_HEX_STEP + 1u] = "";
-	char txh[CF_KEY_LEN * CF_HEX_STEP + 1u] = "";
-	char rxh[CF_KEY_LEN * CF_HEX_STEP + 1u] = "";
+	char sidh[CTRL_HEX_BUF_LEN(CF_SESSION_ID_LEN)] = "";
+	char txh[CTRL_HEX_BUF_LEN(CF_KEY_LEN)] = "";
+	char rxh[CTRL_HEX_BUF_LEN(CF_KEY_LEN)] = "";
 	struct odict *od = NULL;
 	int err;
 
 	if (!audio)
 		return EINVAL;
+
+	tcp_port = audio_tcp_port(audio);
 
 	if (session) {
 		memcpy(sid, session->session_id, sizeof(sid));
@@ -215,36 +223,36 @@ int ctrl_tcp_audio_handle_get_session(
 		randombytes_buf(tx, sizeof(tx));
 		randombytes_buf(rx, sizeof(rx));
 		audio_install_keys(audio, sid, tx, rx, port);
-		audio_hex(txh, tx, sizeof(tx));
-		audio_hex(rxh, rx, sizeof(rx));
+		ctrl_tcp_wire_hex(txh, tx, sizeof(tx));
+		ctrl_tcp_wire_hex(rxh, rx, sizeof(rx));
 		sodium_memzero(tx, sizeof(tx));
 		sodium_memzero(rx, sizeof(rx));
 	}
-	audio_hex(sidh, sid, sizeof(sid));
+	ctrl_tcp_wire_hex(sidh, sid, sizeof(sid));
 
 	err = odict_alloc(&od, CTRL_AUDIO_ODICT_SIZE);
 	if (err)
 		return err;
-	err |= odict_entry_add(od, CTRL_AUDIO_KEY_RESPONSE, ODICT_BOOL, true);
-	err |= odict_entry_add(od, CTRL_AUDIO_KEY_OK, ODICT_BOOL, true);
-	err |= odict_entry_add(od, CTRL_AUDIO_KEY_SESSION_ID, ODICT_STRING,
+	err |= odict_entry_add(od, CTRL_KEY_RESPONSE, ODICT_BOOL, true);
+	err |= odict_entry_add(od, CTRL_KEY_OK, ODICT_BOOL, true);
+	err |= odict_entry_add(od, CTRL_KEY_SESSION_ID, ODICT_STRING,
 			       sidh);
 	if (!aead) {
 		/* Client tx is server rx; client rx is server tx. */
-		err |= odict_entry_add(od, CTRL_AUDIO_KEY_SESSION_KEY_TX,
+		err |= odict_entry_add(od, CTRL_KEY_SESSION_KEY_TX,
 				       ODICT_STRING, rxh);
-		err |= odict_entry_add(od, CTRL_AUDIO_KEY_SESSION_KEY_RX,
+		err |= odict_entry_add(od, CTRL_KEY_SESSION_KEY_RX,
 				       ODICT_STRING, txh);
 	}
-	err |= odict_entry_add(od, CTRL_AUDIO_KEY_UDP_PORT, ODICT_INT,
+	err |= odict_entry_add(od, CTRL_KEY_UDP_PORT, ODICT_INT,
 			       (int64_t)port);
-	err |= odict_entry_add(od, CTRL_AUDIO_KEY_TCP_PORT, ODICT_INT,
+	err |= odict_entry_add(od, CTRL_KEY_TCP_PORT, ODICT_INT,
 			       (int64_t)tcp_port);
 	if (tok)
-		err |= odict_entry_add(od, CTRL_AUDIO_KEY_TOKEN, ODICT_STRING,
+		err |= odict_entry_add(od, CTRL_KEY_TOKEN, ODICT_STRING,
 				       tok);
 	if (!err)
-		err = audio_encode_to_mbuf(resp, od);
+		err = ctrl_tcp_wire_encode_json(resp, od);
 	mem_deref(od);
 	return err;
 }

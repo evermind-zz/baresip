@@ -15,33 +15,17 @@
 #include "crypto_frame.h"
 #include "tcp_netstring.h"
 #include "ctrl_tcp_auth.h"
-
-#ifndef STATIC
-#include <dlfcn.h>
-#endif
+#include "ctrl_tcp_wire.h"
 
 /* ---- protocol constants (only used by this file) ---- */
 
-#define CTRL_CMD_AUTH "auth"
-#define CTRL_CMD_KX_HELLO "kx_hello"
-
-#define CTRL_KEY_RESPONSE "response"
-#define CTRL_KEY_OK "ok"
-#define CTRL_KEY_DATA "data"
-#define CTRL_KEY_TOKEN "token"
-#define CTRL_KEY_SESSION_ID "session_id"
-#define CTRL_KEY_KX_PUB "kx_pub"
-#define CTRL_KEY_KX_TAG "kx_tag"
-
 #define CTRL_AUTH_TIMEOUT_MS 10000
 #define CTRL_AUTH_FAIL_CLOSE_MS 1
-#define CTRL_HEX_BUF_LEN(bytes) ((bytes) * CF_HEX_STEP + 1u)
 #define CTRL_PASSWORD_MAX 256
 #define CTRL_AUTH_MAX_FAILURES 5
 #define CTRL_AUTH_BACKOFF_BASE_MS 500
 #define CTRL_AUTH_BACKOFF_MAX_SHIFT 4
 #define CTRL_ODICT_SIZE 8
-#define CTRL_MODULE_PATH_MAX 256
 #define CTRL_ERROR_STR_MAX 256
 
 struct ctrl_tcp_auth {
@@ -71,22 +55,6 @@ static struct {
 
 /* ---- helpers ---- */
 
-static int auth_print_handler(const char *p, size_t size, void *arg)
-{
-	struct mbuf *mb = arg;
-
-	return mbuf_write_mem(mb, (uint8_t *)p, size);
-}
-
-static int encode_to_mbuf(struct mbuf *mb, struct odict *od)
-{
-	struct re_printf pf = {auth_print_handler, mb};
-
-	mbuf_reset(mb);
-	mb->pos = NETSTRING_HEADER_SIZE;
-	return json_encode_odict(&pf, od);
-}
-
 static int encode_response(struct mbuf *resp, int err, const char *token,
 			   const char *session_id, const char *kx_pub,
 			   const char *kx_tag)
@@ -114,21 +82,18 @@ static int encode_response(struct mbuf *resp, int err, const char *token,
 		e |= odict_entry_add(od, CTRL_KEY_KX_TAG, ODICT_STRING, kx_tag);
 
 	if (!e)
-		e = encode_to_mbuf(resp, od);
+		e = ctrl_tcp_wire_encode_json(resp, od);
 
 	mem_deref(od);
 	return e;
 }
 
-static void auth_hex(char *out, const uint8_t *in, size_t len)
-{
-	for (size_t i = 0; i < len; i++)
-		snprintf(out + i * CF_HEX_STEP, CF_HEX_CHARS, "%02x", in[i]);
-}
-
 static bool password_matches(const char *given, const char *expected)
 {
-	size_t glen = given ? strlen(given) : 0;
+	if (!given)
+		given = "";
+	/* Bound the scan: the configured password is shorter than this. */
+	size_t glen = strnlen(given, CTRL_PASSWORD_MAX);
 	size_t elen = strlen(expected);
 
 	if (glen != elen)
@@ -199,6 +164,7 @@ static int auth_decrypt_into(struct ctrl_tcp_auth *auth,
 	err = cf_decrypt(auth->ctrl_rx, auth->session.session_id, payload, len,
 			 &seq, &ts, pt, len, &ptlen);
 	if (err || seq <= auth->ctrl_rx_seq) {
+		sodium_memzero(pt, len);
 		mem_deref(pt);
 		return EPROTO;
 	}
@@ -207,9 +173,14 @@ static int auth_decrypt_into(struct ctrl_tcp_auth *auth,
 	out->pos = 0;
 	out->end = 0;
 	err = mbuf_write_mem(out, pt, ptlen);
-	if (!err)
+	if (!err) {
+		/* Keep the NUL terminator in the buffer but exclude it from the
+		 * JSON length. */
 		err = mbuf_write_u8(out, 0);
+		out->end = ptlen;
+	}
 	out->pos = 0;
+	sodium_memzero(pt, len);
 	mem_deref(pt);
 	return err;
 }
@@ -261,11 +232,12 @@ static int kx_hello(struct ctrl_tcp_auth *auth, struct tcp_conn *tc,
 	char tag_hex[CTRL_HEX_BUF_LEN(CF_KX_TAG_LEN)] = "";
 	char sid_hex[CTRL_HEX_BUF_LEN(CF_SESSION_ID_LEN)] = "";
 	size_t n = 0;
+	size_t prm_len = prm ? strlen(prm) : 0;
 	int err;
 
-	if (!auth->aead || !prm)
+	if (!auth->aead || prm_len != CF_KX_PUB_LEN * 2u)
 		return EACCES;
-	if (sodium_hex2bin(client_pub, sizeof(client_pub), prm, strlen(prm),
+	if (sodium_hex2bin(client_pub, sizeof(client_pub), prm, prm_len,
 			   NULL, &n, NULL) != 0 || n != sizeof(client_pub))
 		return EINVAL;
 
@@ -299,9 +271,14 @@ static int kx_hello(struct ctrl_tcp_auth *auth, struct tcp_conn *tc,
 		return EPROTO;
 	cf_kx_server_tag(auth_key, client_pub, server_pk, tag);
 
-	auth_hex(server_pub_hex, server_pk, sizeof(server_pk));
-	auth_hex(tag_hex, tag, sizeof(tag));
-	auth_hex(sid_hex, sid, sizeof(sid));
+	ctrl_tcp_wire_hex(server_pub_hex, server_pk, sizeof(server_pk));
+	ctrl_tcp_wire_hex(tag_hex, tag, sizeof(tag));
+	ctrl_tcp_wire_hex(sid_hex, sid, sizeof(sid));
+
+	/* The bootstrap secrets are not needed after the response is built. */
+	sodium_memzero(server_sk, sizeof(server_sk));
+	sodium_memzero(shared, sizeof(shared));
+	sodium_memzero(auth_key, sizeof(auth_key));
 
 	err = encode_response(resp, 0, tok, sid_hex, server_pub_hex, tag_hex);
 	if (err)
@@ -392,8 +369,8 @@ int ctrl_tcp_auth_handle(struct ctrl_tcp_auth *auth, struct tcp_conn *tc,
 int ctrl_tcp_auth_get_session(const struct ctrl_tcp_auth *auth,
 			      struct ctrl_tcp_auth_session *session)
 {
-	if (!auth || !session || !auth->kx_ready)
-		return EINVAL;
+	if (!auth || !session || !auth->kx_ready || !auth->authenticated)
+		return EACCES;
 	*session = auth->session;
 	return 0;
 }

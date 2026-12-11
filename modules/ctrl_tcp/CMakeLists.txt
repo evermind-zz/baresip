@@ -3,7 +3,7 @@ project(ctrl_tcp)
 list(APPEND MODULES_DETECTED ${PROJECT_NAME})
 set(MODULES_DETECTED ${MODULES_DETECTED} PARENT_SCOPE)
 
-set(SRCS ctrl_tcp.c comeback_phone/ctrl_tcp_auth.c comeback_phone/ctrl_tcp_audio.c comeback_phone/ctrl_tcp_comeback_phone.c tcp_netstring.c netstring/netstring.c)
+set(SRCS ctrl_tcp.c comeback_phone/ctrl_tcp_auth.c comeback_phone/ctrl_tcp_audio.c comeback_phone/ctrl_tcp_comeback_phone.c comeback_phone/ctrl_tcp_wire.c tcp_netstring.c netstring/netstring.c)
 
 find_library(SODIUM_LIBRARY NAMES sodium libsodium)
 find_path(SODIUM_INCLUDE_DIR NAMES sodium.h)
