@@ -3,7 +3,7 @@
 Fork-specific changes on top of upstream baresip. Upstream history stays in
 [CHANGELOG.md](CHANGELOG.md).
 
-## Unreleased (for the upcoming comeback-phone 0.4.0)
+## Released with comeback-phone v0.4.0
 
 ### Added
 - `netaudio`: `netaudio_listen` is now honored for UDP and TCP audio.
