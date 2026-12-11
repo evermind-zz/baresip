@@ -5,6 +5,11 @@ Fork-specific changes on top of upstream baresip. Upstream history stays in
 
 ## Unreleased (for the upcoming comeback-phone 0.4.0)
 
+### Added
+- `netaudio`: `netaudio_listen` is now honored for UDP and TCP audio.
+  `::` binds a dual-stack IPv6 wildcard (IPv4 clients arrive as v4-mapped
+  addresses) with an IPv4 wildcard fallback; `0.0.0.0` remains IPv4-only.
+
 ### Changed
 - `ctrl_tcp`: the encrypted control layer moved to `comeback_phone/ctrl_tcp_auth.c`.
   `ctrl_tcp.c` keeps only hooks (decrypt, command dispatch, send, connection

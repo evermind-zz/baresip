@@ -79,7 +79,7 @@ module          netaudio.so
 ctrl_tcp_listen 0.0.0.0:4444
 ctrl_tcp_pass   <strong-password>
 ctrl_tcp_aead   yes
-netaudio_listen 0.0.0.0
+netaudio_listen 0.0.0.0   # use :: for a dual-stack IPv6 wildcard
 netaudio_port   5000
 netaudio_tcp_port 5000
 audio_player    netaudio

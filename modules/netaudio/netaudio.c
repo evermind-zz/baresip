@@ -73,6 +73,10 @@ static struct {
     _Atomic uint64_t tx_seq;
     int sock;
     _Atomic uint16_t port;
+    /* Listen address for UDP and TCP audio. Address only; the ports come from
+       netaudio_port / netaudio_tcp_port. Defaults to 0.0.0.0 for compatibility;
+       set netaudio_listen to :: for a dual-stack wildcard. */
+    struct sa listen;
     /* TCP audio transport (optional fallback). Single client: a new
        connection replaces the previous one. */
     int tcp_listen;
@@ -417,28 +421,84 @@ static int netaudio_tcp_accept_loop(void *arg)
     return 0;
 }
 
+/* Configured listen address. netaudio_listen is address-only because the
+ * ports are configured separately; accept both "::" and "[::]" spellings. */
+static int netaudio_listen_addr(struct sa *sa, uint16_t port)
+{
+    struct pl pl;
+    char addr[64];
+    size_t len;
+
+    if (conf_get(conf_cur(), "netaudio_listen", &pl) != 0)
+        return sa_set_str(sa, "0.0.0.0", port);
+
+    if (!pl.p || pl.l == 0 || pl.l >= sizeof(addr))
+        return EINVAL;
+
+    memcpy(addr, pl.p, pl.l);
+    addr[pl.l] = '\0';
+    len = strlen(addr);
+    if (len >= 2 && addr[0] == '[' && addr[len - 1] == ']') {
+        memmove(addr, addr + 1, len - 2);
+        addr[len - 2] = '\0';
+    }
+    return sa_set_str(sa, addr, port);
+}
+
+/* Create and bind one UDP/TCP audio socket. An IPv6 wildcard is made
+ * dual-stack; if IPv6 is unavailable it falls back to an IPv4 wildcard. A
+ * specific IPv6 address is never silently replaced by IPv4. */
+static int netaudio_open_socket(int type, uint16_t port, int *fdp)
+{
+    struct sa bind_addr = g_session.listen;
+    int af = sa_af(&bind_addr);
+    int fd;
+
+    sa_set_port(&bind_addr, port);
+    for (;;) {
+        fd = socket(af, type, 0);
+        if (fd < 0) {
+            if (af == AF_INET6 && sa_is_any(&bind_addr)) {
+                af = AF_INET;
+                (void)sa_set_str(&bind_addr, "0.0.0.0", port);
+                continue;
+            }
+            return -1;
+        }
+
+        (void)net_sockopt_reuse_set(fd, true);
+        if (af == AF_INET6 && sa_is_any(&bind_addr))
+            (void)net_sockopt_v6only(fd, false);
+
+        if (bind(fd, &bind_addr.u.sa, bind_addr.len) == 0)
+            break;
+
+        close(fd);
+        if (af == AF_INET6 && sa_is_any(&bind_addr)) {
+            af = AF_INET;
+            (void)sa_set_str(&bind_addr, "0.0.0.0", port);
+            continue;
+        }
+        return -1;
+    }
+
+    *fdp = fd;
+    return 0;
+}
+
 static int netaudio_tcp_ensure_listen(uint16_t port)
 {
-    struct sockaddr_in la;
-    int reuse = 1;
+    int fd;
 
     if (g_session.tcp_listen >= 0)
         return 0;
-    g_session.tcp_listen = socket(AF_INET, SOCK_STREAM, 0);
-    if (g_session.tcp_listen < 0)
+    if (netaudio_open_socket(SOCK_STREAM, port, &fd) != 0)
         return -1;
-    setsockopt(g_session.tcp_listen, SOL_SOCKET, SO_REUSEADDR,
-               &reuse, sizeof(reuse));
-    memset(&la, 0, sizeof(la));
-    la.sin_family = AF_INET;
-    la.sin_port = htons(port);
-    la.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(g_session.tcp_listen, (struct sockaddr *)&la, sizeof(la)) < 0 ||
-        listen(g_session.tcp_listen, NET_AUDIO_LISTEN_BACKLOG) < 0) {
-        close(g_session.tcp_listen);
-        g_session.tcp_listen = -1;
+    if (listen(fd, NET_AUDIO_LISTEN_BACKLOG) < 0) {
+        close(fd);
         return -1;
     }
+    g_session.tcp_listen = fd;
     atomic_store_explicit(&g_session.tcp_accept_run, true, memory_order_relaxed);
     if (thrd_create(&g_session.tcp_accept_thr, netaudio_tcp_accept_loop,
                     NULL) != thrd_success) {
@@ -454,24 +514,13 @@ static int netaudio_tcp_ensure_listen(uint16_t port)
 /* ---- session ---- */
 static int netaudio_ensure_socket(void) {
     if (g_session.sock >= 0) return 0;
-    g_session.sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (g_session.sock < 0) return -1;
-    int reuse = 1;
-    setsockopt(g_session.sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    if (netaudio_open_socket(SOCK_DGRAM, netaudio_port(),
+                             &g_session.sock) != 0)
+        return -1;
     struct timeval tv;
     tv.tv_sec = 0;
     tv.tv_usec = NET_AUDIO_RECV_TIMEOUT_US; /* 50ms timeout so src_thread exits promptly on stop/Ctrl-C */
     setsockopt(g_session.sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    struct sockaddr_in la;
-    memset(&la, 0, sizeof(la));
-    la.sin_family = AF_INET;
-    la.sin_port = htons(netaudio_port());
-    la.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(g_session.sock, (struct sockaddr *)&la, sizeof(la)) < 0) {
-        close(g_session.sock);
-        g_session.sock = -1;
-        return -1;
-    }
     return 0;
 }
 
@@ -846,6 +895,10 @@ static int netaudio_init(void) {
     atomic_store_explicit(&g_session.port,
                           (uint16_t)(p > 0 && p <= CF_PORT_MAX ? p : CF_DEFAULT_PORT),
                           memory_order_relaxed);
+    if (netaudio_listen_addr(&g_session.listen, netaudio_port()) != 0) {
+        warning("netaudio: invalid netaudio_listen, using 0.0.0.0\n");
+        (void)sa_set_str(&g_session.listen, "0.0.0.0", netaudio_port());
+    }
     (void)conf_get_u32(conf_cur(), "netaudio_tcp_port", &tcp_port);
     if (tcp_port > 0 && tcp_port <= CF_PORT_MAX) {
         if (netaudio_tcp_ensure_listen((uint16_t)tcp_port) == 0) {
